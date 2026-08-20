@@ -18,10 +18,52 @@ DB_FILE = "chess_pipeline.db"
 
 @st.cache_data(ttl=60)
 def load_data(username: str):
-    """Query DuckDB and normalize evaluations relative to target user."""
+    """Query DuckDB and normalize evaluations relative to target user, strictly filtering checkmate artifacts."""
     con = duckdb.connect(DB_FILE, read_only=True)
     
+    # Correct 1-based DuckDB array slice: moves[1:len(moves)-1] excludes ONLY the final move
     query = f"""
+    WITH processed_evals AS (
+        SELECT 
+            game_url,
+            date_played,
+            white,
+            black,
+            result,
+            time_control,
+            accuracy_white,
+            accuracy_black,
+            CASE WHEN white = '{username}' THEN 'white' ELSE 'black' END AS user_color,
+            CASE 
+                WHEN len(moves) > 1 THEN moves[1:len(moves)-1] 
+                ELSE moves 
+            END AS moves_excl_last
+        FROM analyzed_games
+        WHERE white = '{username}' OR black = '{username}'
+    ),
+    user_evals AS (
+        SELECT 
+            *,
+            -- Unnest array using ONLY valid struct keys ("score_after")
+            ARRAY(
+                SELECT 
+                    CASE 
+                        WHEN user_color = 'white' THEN CAST(m['score_after'] AS FLOAT)
+                        ELSE -CAST(m['score_after'] AS FLOAT)
+                    END
+                FROM UNNEST(moves_excl_last) AS t(m)
+                WHERE CAST(m['score_after'] AS FLOAT) != -10.0 
+                  AND CAST(m['score_after'] AS FLOAT) != 10.0
+            ) AS user_scores_excl_last
+        FROM processed_evals
+    ),
+    eval_bounds AS (
+        SELECT 
+            *,
+            (SELECT MAX(s) FROM UNNEST(user_scores_excl_last) AS t(s)) AS user_max_eval,
+            (SELECT MIN(s) FROM UNNEST(user_scores_excl_last) AS t(s)) AS user_min_eval
+        FROM user_evals
+    )
     SELECT 
         game_url,
         date_played,
@@ -29,18 +71,17 @@ def load_data(username: str):
         black,
         result,
         time_control,
-        CASE WHEN white = '{username}' THEN 'white' ELSE 'black' END AS user_color,
+        user_color,
         CASE 
             WHEN (white = '{username}' AND result = '1-0') OR (black = '{username}' AND result = '0-1') THEN 'win'
             WHEN result = '1/2-1/2' THEN 'draw'
             ELSE 'loss'
         END AS user_result,
-        CASE WHEN white = '{username}' THEN accuracy_white ELSE accuracy_black END AS user_accuracy,
-        CASE WHEN white = '{username}' THEN accuracy_black ELSE accuracy_white END AS opp_accuracy,
-        CASE WHEN white = '{username}' THEN max_eval ELSE -min_eval END AS user_max_eval,
-        CASE WHEN white = '{username}' THEN min_eval ELSE -max_eval END AS user_min_eval
-    FROM analyzed_games
-    WHERE white = '{username}' OR black = '{username}'
+        CASE WHEN user_color = 'white' THEN accuracy_white ELSE accuracy_black END AS user_accuracy,
+        CASE WHEN user_color = 'white' THEN accuracy_black ELSE accuracy_white END AS opp_accuracy,
+        COALESCE(user_max_eval, 0.0) AS user_max_eval,
+        COALESCE(user_min_eval, 0.0) AS user_min_eval
+    FROM eval_bounds
     ORDER BY date_played DESC
     """
     df = con.execute(query).df()
@@ -230,7 +271,7 @@ else:
         selectable_df['date_played'].astype(str) + " | vs " + 
         selectable_df.apply(lambda r: r['black'] if r['white'] == username else r['white'], axis=1) +
         " (" + selectable_df['user_result'].str.upper() + 
-        ", Peak: " + selectable_df['user_max_eval'].map('{:+.2f}'.format) + ")"
+        ", Min Deficit: " + selectable_df['user_min_eval'].map('{:+.2f}'.format) + ")"
     )
 
     selected_label = st.selectbox("Choose a game to inspect:", options=selectable_df['label'].tolist())
@@ -241,17 +282,14 @@ else:
     if df_moves is not None and not df_moves.empty:
         st.caption(f"**White:** {meta['white']} | **Black:** {meta['black']} | **Result:** {meta['result']} | [Open on Chess.com]({selected_game_url})")
 
-        # Initialize session state for move_step
         if "move_step" not in st.session_state:
             st.session_state.move_step = 0
 
         max_ply = len(df_moves) - 1
 
-        # Reset or clamp step if switching between games of different lengths
         if st.session_state.move_step > max_ply:
             st.session_state.move_step = 0
 
-        # Callback functions for seamless button state updates
         def step_prev():
             if st.session_state.move_step > 0:
                 st.session_state.move_step -= 1
@@ -260,16 +298,13 @@ else:
             if st.session_state.move_step < max_ply:
                 st.session_state.move_step += 1
 
-        # Two-column layout: Left = Chart & Navigation, Right = Chessboard
         chart_col, board_col = st.columns([3, 2])
 
         with chart_col:
-            # Navigation Buttons with Callbacks
             btn_col1, btn_col2, _ = st.columns([1, 1, 4])
             btn_col1.button("◀ Prev Move", on_click=step_prev, use_container_width=True)
             btn_col2.button("Next Move ▶", on_click=step_next, use_container_width=True)
 
-            # Slider directly bound to 'move_step'
             st.slider(
                 "Move Navigation",
                 min_value=0,
@@ -277,13 +312,10 @@ else:
                 key="move_step"
             )
 
-            # Retrieve active row based on state
             curr_row = df_moves.iloc[st.session_state.move_step]
 
-            # Centipawn Evaluation Chart
             fig_eval = go.Figure()
 
-            # Line plot
             fig_eval.add_trace(go.Scatter(
                 x=df_moves['half_move'],
                 y=df_moves['score_clamped'],
@@ -294,7 +326,6 @@ else:
                 hovertemplate="<b>%{text}</b><br>Eval: %{y:+.2f}<extra></extra>"
             ))
 
-            # Red Blunder Markers
             blunders = df_moves[df_moves['is_blunder'] & df_moves['is_user']]
             if not blunders.empty:
                 fig_eval.add_trace(go.Scatter(
@@ -308,7 +339,6 @@ else:
                     customdata=blunders['penalty']
                 ))
 
-            # Active position marker indicator
             fig_eval.add_trace(go.Scatter(
                 x=[curr_row['half_move']],
                 y=[curr_row['score_clamped']],
@@ -330,11 +360,9 @@ else:
 
             st.plotly_chart(fig_eval, use_container_width=True)
 
-        # Right Column: Live Chessboard
         with board_col:
             st.markdown(f"#### Position after: **{curr_row['move_label']}**")
             
-            # Render SVG Board flipped based on user color
             svg_html = render_svg_board(
                 fen=curr_row['fen'],
                 orientation=meta['user_color'],
@@ -342,7 +370,6 @@ else:
             )
             st.markdown(svg_html, unsafe_allow_html=True)
 
-            # Move Info Card
             st.info(
                 f"**Eval:** `{curr_row['score_raw']:+.2f}` | "
                 f"**Move Accuracy:** `{curr_row['accuracy']:.1f}%` "
