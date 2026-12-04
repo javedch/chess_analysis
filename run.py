@@ -92,6 +92,7 @@ def run(download: bool = True, month_filter: str | None = None):
 
     if not to_analyse:
         print("  Nothing new to analyse. Done.")
+        sync_duckdb()
         return
 
     engine = open_engine()

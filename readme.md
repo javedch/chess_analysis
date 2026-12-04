@@ -1,9 +1,24 @@
-# Chess Analysis Pipeline
+# Chess Analysis Pipeline & Dashboard
 
-Downloads your Chess.com games and analyses every move with local Stockfish,
-producing per-game JSON files matching the schema in your desired output.
+Downloads your Chess.com games, analyses every move locally with Stockfish, stores the results in DuckDB, and launches an interactive Streamlit dashboard.
 
-## Setup
+---
+
+## Quick Start (Windows)
+
+1. Download or clone this folder.
+2. Double-click **`start.bat`**.
+
+On first run, `start.bat` automatically:
+- Checks for Python 3.10+ (and offers to install Python 3.12 via `winget` if missing).
+- Creates `.venv` and installs all packages from `requirements.txt`.
+- Downloads the latest Windows Stockfish binary into `stockfish/`.
+- Prompts for your Chess.com username and generates `config.py`.
+- Lets you download & analyse your games (all new games, or just the current month) and opens the Streamlit dashboard in your browser.
+
+---
+
+## Manual Setup (macOS / Linux / Windows)
 
 ```bash
 # 1. Create a virtual environment
@@ -12,27 +27,34 @@ source .venv/bin/activate   # Windows: .venv\Scripts\activate
 
 # 2. Install dependencies
 pip install -r requirements.txt
+
+# 3. Create your config file
+cp config_example.py config.py
 ```
 
-## Configuration
+### Configuration (`config.py`)
 
 Edit `config.py`:
 
 ```python
 CHESS_COM_USERNAME = "your_chess_com_username"
-STOCKFISH_PATH     = "/path/to/your/stockfish"   # e.g. /usr/local/bin/stockfish
-STOCKFISH_DEPTH    = 18    # higher = slower but more accurate
+STOCKFISH_PATH     = "/path/to/your/stockfish"   # leave "" to auto-detect from PATH
+STOCKFISH_DEPTH    = 12    # higher = slower but more accurate
 ```
 
-To find your Stockfish binary path:
-- **Mac (downloaded)**: wherever you unzipped it, e.g. `~/Downloads/stockfish/stockfish-macos`
-- **Mac (Homebrew)**: `which stockfish` → usually `/opt/homebrew/bin/stockfish`
-- **Windows**: full path to `stockfish.exe`
+To install or locate Stockfish:
+- **macOS (Homebrew):** `brew install stockfish` (usually `/opt/homebrew/bin/stockfish`, or leave `STOCKFISH_PATH = ""` to auto-detect)
+- **Ubuntu / Debian:** `sudo apt install stockfish` (or download from [stockfishchess.org/download](https://stockfishchess.org/download/))
+- **Windows:** run `start.bat`, or download from [stockfishchess.org/download](https://stockfishchess.org/download/) and set `STOCKFISH_PATH` to `stockfish.exe`
+
+---
 
 ## Usage
 
+### Run the analysis pipeline
+
 ```bash
-# Full run: download all new games + analyse
+# Full run: download new games, analyse with Stockfish, and sync to DuckDB
 python run.py
 
 # Skip download (re-analyse from existing data/)
@@ -42,9 +64,21 @@ python run.py --no-download
 python run.py --month 2026-04
 ```
 
-## Output
+On macOS/Linux you can also use `./run_chess.sh` (which activates `.venv` and forwards all arguments to `run.py`).
 
-Each analysed game is written to `output/YYYY-MM_<game_id>.json`:
+### Launch the dashboard
+
+```bash
+streamlit run dashboard.py
+```
+
+Then open `http://localhost:8501` in your browser.
+
+---
+
+## Output & Database
+
+Each analysed game is written to `output/YYYY-MM/<game_id>.json`:
 
 ```json
 {
@@ -56,44 +90,50 @@ Each analysed game is written to `output/YYYY-MM_<game_id>.json`:
   "time_control": "600",
   "moves": [
     {
+      "side": "white",
       "fen_before": "rnbqkbnr/pppppppp/...",
       "move": "e2e4",
       "engine_best_move": "e2e4",
       "score_before": 0.0,
       "score_after": 0.33,
-      "penalty": 0.0
+      "penalty": 0.0,
+      "move_accuracy": 100.0
     }
   ],
   "accuracy": {
-    "avg_penalty": 0.28,
-    "accuracy_percentage": 90.5
+    "white": 90.5,
+    "black": 84.2
   },
   "centipawn_scores": [0.33, 0.45, ...]
 }
 ```
 
+`run.py` automatically syncs analysed JSON files into `chess_pipeline.db` (DuckDB), which powers `dashboard.py`.
+
 ### Score convention
 
-- Scores are in **pawns** (1.0 = 1 pawn advantage)
-- Always from the perspective of **the player who just moved**
-- Positive = that player is better
-- `penalty` = how much worse than the engine's best move (0 = best move played)
+- Scores are in **pawns** (`1.0` = 1 pawn advantage) from **White's perspective** (positive = White is better, negative = Black is better); the dashboard normalizes evaluations to the selected player's perspective.
+- `penalty` = how much worse the played move was than the engine's best move (`0.0` = best move played).
 
 ## Incremental runs
 
-The pipeline tracks already-analysed games by their `game_url`. Re-running
-`python run.py` will only process new games downloaded since the last run.
-The current month's archive is always re-fetched (it's incomplete mid-month).
+The pipeline tracks already-analysed games by their `game_url`. Re-running `run.py` (or choosing option `1` in `start.bat`) only downloads the current month + new months and analyses games not yet in `output/`.
 
 ## Project structure
 
-```
-chess_pipeline/
-├── config.py        # ← edit this
-├── fetch.py         # Chess.com API downloader
-├── analyse.py       # Stockfish analysis logic
-├── run.py           # Pipeline orchestrator
+```text
+chess/
+├── start.bat          # Windows one-click setup & launcher
+├── run_chess.sh       # Linux/macOS pipeline wrapper
+├── config_example.py  # Template for config.py
+├── fetch.py           # Chess.com API downloader
+├── analyse.py         # Stockfish analysis logic
+├── db.py              # Syncs output JSONs into DuckDB
+├── run.py             # Pipeline orchestrator
+├── dashboard.py       # Streamlit interactive dashboard
 ├── requirements.txt
-├── data/            # Raw game JSON from Chess.com (auto-created)
-└── output/          # Per-game analysis JSON (auto-created)
+├── stockfish/         # Downloaded Stockfish binary (Windows setup)
+├── data/              # Raw game JSON from Chess.com (auto-created)
+├── output/            # Per-game analysis JSON (auto-created)
+└── chess_pipeline.db  # DuckDB database for dashboard (auto-created)
 ```

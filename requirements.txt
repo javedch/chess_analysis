@@ -1,3 +1,6 @@
 chess
-chess.engine
 requests
+duckdb
+pandas
+plotly
+streamlit

@@ -40,6 +40,8 @@ data/
 output/
 stockfish-ubuntu-x86-64-avx512/
 stockfish-ubuntu-x86-64-avx512*
+stockfish/
+stockfish.zip
 config.py
 chess.code-workspace
 

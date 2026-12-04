@@ -9,6 +9,7 @@ Accuracy uses the Chess.com formula:
   clamped to [0, 100], averaged across all moves per side.
 """
 import math
+import shutil
 
 import chess
 import chess.engine
@@ -121,4 +122,9 @@ def analyse_game(pgn_text: str, engine: chess.engine.SimpleEngine) -> dict:
 
 
 def open_engine() -> chess.engine.SimpleEngine:
-    return chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
+    path = STOCKFISH_PATH or shutil.which("stockfish")
+    if not path:
+        raise FileNotFoundError(
+            "Stockfish binary not found. Set STOCKFISH_PATH in config.py or install Stockfish on PATH."
+        )
+    return chess.engine.SimpleEngine.popen_uci(path)

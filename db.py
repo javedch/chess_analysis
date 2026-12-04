@@ -1,5 +1,6 @@
 # db.py
 import os
+from pathlib import Path
 import duckdb
 from config import OUTPUT_DIR
 
@@ -7,14 +8,14 @@ DB_FILE = "chess_pipeline.db"
 
 def sync_duckdb():
     """Reads all analyzed JSON files from OUTPUT_DIR and syncs them into DuckDB."""
-    if not os.path.exists(OUTPUT_DIR):
-        print("No output directory found to sync.")
+    if not os.path.exists(OUTPUT_DIR) or not any(Path(OUTPUT_DIR).rglob("*.json")):
+        print("No output JSON files found to sync.")
         return
 
     con = duckdb.connect(DB_FILE)
     
-    # Use recursive wildcard syntax supported natively by DuckDB
-    json_pattern = os.path.join(OUTPUT_DIR, "**", "*.json")
+    # Use forward slashes so DuckDB's recursive wildcard works on Windows too
+    json_pattern = Path(OUTPUT_DIR).as_posix().rstrip("/") + "/**/*.json"
 
     print("\n[4/4] Syncing JSON analysis to DuckDB …")
 
