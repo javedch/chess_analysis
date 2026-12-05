@@ -1,4 +1,5 @@
 import base64
+import math
 import chess
 import chess.svg
 import duckdb
@@ -15,6 +16,27 @@ st.set_page_config(
 )
 
 DB_FILE = "chess_pipeline.db"
+
+# Move classification by drop in win probability (same thresholds as Lichess)
+SEVERITY_THRESHOLDS = [("blunder", 30.0), ("mistake", 20.0), ("inaccuracy", 10.0)]
+SEVERITY_STYLE = {
+    "blunder": dict(color="#d62728", symbol="x", size=11, icon="??"),
+    "mistake": dict(color="#ff7f0e", symbol="diamond", size=9, icon="?"),
+    "inaccuracy": dict(color="#e6c229", symbol="circle", size=7, icon="?!"),
+}
+
+
+def win_percent(pawns: float) -> float:
+    """Winning chances (0-100) for the side whose perspective `pawns` is in (Lichess model)."""
+    cp = max(min(pawns * 100.0, 1000.0), -1000.0)
+    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * cp)) - 1.0)
+
+
+def classify_move(win_loss: float) -> str | None:
+    for label, threshold in SEVERITY_THRESHOLDS:
+        if win_loss >= threshold:
+            return label
+    return None
 
 
 def _sql_escape(value: str) -> str:
@@ -123,42 +145,79 @@ def load_game_moves(game_url: str, username: str):
             "side": "none",
             "is_user": False,
             "move": "Start",
+            "san": "",
+            "best_san": None,
             "score_raw": 0.0,
             "score_clamped": 0.0,
             "penalty": 0.0,
+            "win_loss": 0.0,
             "accuracy": 100.0,
+            "severity": None,
+            "is_error": False,
             "is_blunder": False,
             "fen": board.fen(),
+            "fen_before": None,
             "last_move": None,
+            "best_move": None,
         }
     ]
 
     for idx, m in enumerate(moves, 1):
         move_num = (idx + 1) // 2
         is_white = m["side"] == "white"
-        label = f"{move_num}. {m['move']}" if is_white else f"{move_num}... {m['move']}"
+        mover_sign = 1.0 if is_white else -1.0
 
-        parsed_move = board.push_san(m["move"])
+        fen_before = board.fen()
+        played = chess.Move.from_uci(m["move"])
+        san = board.san(played)
 
+        best_move, best_san = None, None
+        best_uci = m.get("engine_best_move")
+        if best_uci:
+            try:
+                candidate = chess.Move.from_uci(best_uci)
+                if board.is_legal(candidate):
+                    best_move, best_san = candidate, board.san(candidate)
+            except ValueError:
+                pass
+
+        board.push(played)
+
+        score_before = m.get("score_before", 0.0)
         raw_score = m.get("score_after", 0.0)
         user_score = raw_score if user_color == "white" else -raw_score
         clamped_score = max(min(user_score, 10.0), -10.0)
         penalty = m.get("penalty", 0.0)
 
+        # Drop in the mover's winning chances (0-100 scale)
+        win_loss = max(
+            0.0,
+            win_percent(mover_sign * score_before) - win_percent(mover_sign * raw_score),
+        )
+        # Playing the engine's own choice is never an error (eval drift is depth noise)
+        severity = None if played == best_move else classify_move(win_loss)
+
         move_data.append(
             {
                 "half_move": idx,
-                "move_label": label,
+                "move_label": f"{move_num}. {san}" if is_white else f"{move_num}... {san}",
                 "side": m["side"],
                 "is_user": m["side"] == user_color,
                 "move": m["move"],
+                "san": san,
+                "best_san": best_san,
                 "score_raw": user_score,
                 "score_clamped": clamped_score,
                 "penalty": penalty,
+                "win_loss": win_loss,
                 "accuracy": m.get("move_accuracy", 100.0),
-                "is_blunder": penalty >= 1.0,
+                "severity": severity,
+                "is_error": severity in ("mistake", "blunder"),
+                "is_blunder": severity == "blunder",
                 "fen": board.fen(),
-                "last_move": parsed_move,
+                "fen_before": fen_before,
+                "last_move": played,
+                "best_move": best_move,
             }
         )
 
@@ -167,7 +226,12 @@ def load_game_moves(game_url: str, username: str):
     return meta, df_moves
 
 
-def render_svg_board(fen: str, orientation: str = "white", last_move: chess.Move = None) -> str:
+def render_svg_board(
+    fen: str,
+    orientation: str = "white",
+    last_move: chess.Move = None,
+    arrows: list | None = None,
+) -> str:
     """Render a clean SVG chessboard from FEN notation."""
     board = chess.Board(fen)
     flipped = orientation == "black"
@@ -175,6 +239,7 @@ def render_svg_board(fen: str, orientation: str = "white", last_move: chess.Move
         board=board,
         flipped=flipped,
         lastmove=last_move,
+        arrows=arrows or [],
         size=400,
     )
     b64 = base64.b64encode(svg_data.encode("utf-8")).decode("utf-8")
@@ -412,13 +477,19 @@ else:
     meta, df_moves = load_game_moves(selected_game_url, username)
 
     if df_moves is not None and not df_moves.empty:
-        user_blunders_df = df_moves[df_moves["is_blunder"] & df_moves["is_user"]]
-        user_blunders = int(len(user_blunders_df))
+        user_moves = df_moves[df_moves["is_user"]]
+        severity_counts = user_moves["severity"].value_counts()
+        n_inacc = int(severity_counts.get("inaccuracy", 0))
+        n_mist = int(severity_counts.get("mistake", 0))
+        n_blund = int(severity_counts.get("blunder", 0))
+        # Mistakes + blunders: what "Next Error" steps through and what table clicks jump to
+        user_errors_df = user_moves[user_moves["is_error"]]
 
         st.caption(
             f"**White:** {meta['white']} | **Black:** {meta['black']} | **Result:** {meta['result']} | "
             f"**Your Accuracy:** {selected_row['user_accuracy']:.1f}% | **Opp Accuracy:** {selected_row['opp_accuracy']:.1f}% | "
-            f"**Your Blunders:** {user_blunders} | [Open on Chess.com]({selected_game_url})"
+            f"**Your Errors:** {n_blund} blunders · {n_mist} mistakes · {n_inacc} inaccuracies | "
+            f"[Open on Chess.com]({selected_game_url})"
         )
 
         if "move_step" not in st.session_state:
@@ -426,11 +497,11 @@ else:
 
         max_ply = len(df_moves) - 1
 
-        # When arriving from a table click, jump to your biggest blunder (if any)
+        # When arriving from a table click, jump to your costliest move (if any)
         if st.session_state.get("jump_to_turning_point"):
             st.session_state.jump_to_turning_point = False
-            if not user_blunders_df.empty:
-                worst_idx = user_blunders_df["penalty"].idxmax()
+            if not user_errors_df.empty:
+                worst_idx = user_errors_df["win_loss"].idxmax()
                 st.session_state.move_step = int(df_moves.loc[worst_idx, "half_move"])
             else:
                 st.session_state.move_step = 0
@@ -449,12 +520,12 @@ else:
             if st.session_state.move_step < max_ply:
                 st.session_state.move_step += 1
 
-        def step_next_blunder():
-            future = user_blunders_df[user_blunders_df["half_move"] > st.session_state.move_step]
+        def step_next_error():
+            future = user_errors_df[user_errors_df["half_move"] > st.session_state.move_step]
             if not future.empty:
                 st.session_state.move_step = int(future.iloc[0]["half_move"])
-            elif not user_blunders_df.empty:
-                st.session_state.move_step = int(user_blunders_df.iloc[0]["half_move"])
+            elif not user_errors_df.empty:
+                st.session_state.move_step = int(user_errors_df.iloc[0]["half_move"])
 
         chart_col, board_col = st.columns([3, 2])
 
@@ -464,9 +535,10 @@ else:
             btn_col2.button("◀ Prev", on_click=step_prev, width="stretch")
             btn_col3.button("Next ▶", on_click=step_next, width="stretch")
             btn_col4.button(
-                "⚠️ Next Blunder",
-                on_click=step_next_blunder,
-                disabled=user_blunders_df.empty,
+                "⚠️ Next Error",
+                on_click=step_next_error,
+                disabled=user_errors_df.empty,
+                help="Jump to your next mistake or blunder",
                 width="stretch",
             )
 
@@ -493,17 +565,24 @@ else:
                 )
             )
 
-            if not user_blunders_df.empty:
+            for severity in ("inaccuracy", "mistake", "blunder"):
+                sev_df = user_moves[user_moves["severity"] == severity]
+                if sev_df.empty:
+                    continue
+                style = SEVERITY_STYLE[severity]
                 fig_eval.add_trace(
                     go.Scatter(
-                        x=user_blunders_df["half_move"],
-                        y=user_blunders_df["score_clamped"],
+                        x=sev_df["half_move"],
+                        y=sev_df["score_clamped"],
                         mode="markers",
-                        name="Blunders",
-                        marker=dict(color="red", size=10, symbol="x"),
-                        text=user_blunders_df["move_label"],
-                        hovertemplate="<b>⚠️ %{text}</b><br>Penalty: -%{customdata:.2f}<extra></extra>",
-                        customdata=user_blunders_df["penalty"],
+                        name=f"{severity.capitalize()} ({style['icon']})",
+                        marker=dict(color=style["color"], size=style["size"], symbol=style["symbol"]),
+                        text=sev_df["move_label"] + style["icon"],
+                        customdata=sev_df[["win_loss", "best_san"]].fillna("—").values,
+                        hovertemplate=(
+                            "<b>%{text}</b><br>Win chance lost: %{customdata[0]:.0f}%"
+                            "<br>Best: %{customdata[1]}<extra></extra>"
+                        ),
                     )
                 )
 
@@ -520,7 +599,7 @@ else:
 
             fig_eval.add_hline(y=0, line_dash="dash", line_color="gray")
             fig_eval.update_layout(
-                title="Centipawn Evaluation Curve",
+                title="Evaluation Curve",
                 xaxis_title="Move Progress (Ply)",
                 yaxis_title="Advantage (+ User / - Opponent)",
                 yaxis=dict(range=[-10.5, 10.5]),
@@ -531,17 +610,53 @@ else:
             st.plotly_chart(fig_eval, width="stretch")
 
         with board_col:
-            st.markdown(f"#### Position after: **{curr_row['move_label']}**")
-
-            svg_html = render_svg_board(
-                fen=curr_row["fen"],
-                orientation=meta["user_color"],
-                last_move=curr_row["last_move"],
+            show_best = st.toggle(
+                "Show best move on errors",
+                value=True,
+                help="For inaccuracies, mistakes and blunders, show the position before the move: "
+                "red arrow = move played, green arrow = engine's choice.",
             )
+            severity = curr_row["severity"]
+            explain = show_best and severity is not None and curr_row["best_move"] is not None
+
+            if explain:
+                icon = SEVERITY_STYLE[severity]["icon"]
+                st.markdown(f"#### Position before: **{curr_row['move_label']}{icon}**")
+                svg_html = render_svg_board(
+                    fen=curr_row["fen_before"],
+                    orientation=meta["user_color"],
+                    arrows=[
+                        chess.svg.Arrow(
+                            curr_row["last_move"].from_square,
+                            curr_row["last_move"].to_square,
+                            color="#d62728cc",
+                        ),
+                        chess.svg.Arrow(
+                            curr_row["best_move"].from_square,
+                            curr_row["best_move"].to_square,
+                            color="#2ca02ccc",
+                        ),
+                    ],
+                )
+            else:
+                st.markdown(f"#### Position after: **{curr_row['move_label']}**")
+                svg_html = render_svg_board(
+                    fen=curr_row["fen"],
+                    orientation=meta["user_color"],
+                    last_move=curr_row["last_move"],
+                )
             st.markdown(svg_html, unsafe_allow_html=True)
 
-            st.info(
+            details = (
                 f"**Eval:** `{curr_row['score_raw']:+.2f}` | "
-                f"**Move Accuracy:** `{curr_row['accuracy']:.1f}%` "
-                + (f"| ⚠️ **Penalty:** `-{curr_row['penalty']:.2f}`" if curr_row["is_blunder"] else "")
+                f"**Move Accuracy:** `{curr_row['accuracy']:.1f}%`"
             )
+            if severity is not None:
+                who = "You" if curr_row["is_user"] else "Opponent"
+                details += (
+                    f"\n\n**{severity.capitalize()}** ({who}): **{curr_row['san']}** cost "
+                    f"`{curr_row['win_loss']:.0f}%` win chance"
+                    + (f" — best was **{curr_row['best_san']}**" if curr_row["best_san"] else "")
+                )
+            box = {"blunder": st.error, "mistake": st.warning}.get(severity, st.info)
+            box(details)
