@@ -1,12 +1,13 @@
 import base64
-import math
 import chess
 import chess.svg
 import duckdb
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from config import CHESS_COM_USERNAME
+import insights
 
 # --- PAGE SETUP ---
 st.set_page_config(
@@ -26,10 +27,11 @@ SEVERITY_STYLE = {
 }
 
 
-def win_percent(pawns: float) -> float:
-    """Winning chances (0-100) for the side whose perspective `pawns` is in (Lichess model)."""
-    cp = max(min(pawns * 100.0, 1000.0), -1000.0)
-    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * cp)) - 1.0)
+def win_percent(pawns):
+    """Winning chances (0-100) for the side whose perspective `pawns` is in (Lichess model).
+    Works on scalars and numpy arrays."""
+    cp = np.clip(np.asarray(pawns, dtype=float) * 100.0, -1000.0, 1000.0)
+    return 50.0 + 50.0 * (2.0 / (1.0 + np.exp(-0.00368208 * cp)) - 1.0)
 
 
 def classify_move(win_loss: float) -> str | None:
@@ -48,6 +50,18 @@ def load_data(username: str):
     """Query DuckDB and normalize evaluations relative to target user, strictly filtering checkmate artifacts."""
     safe_user = _sql_escape(username.strip())
     con = duckdb.connect(DB_FILE, read_only=True)
+    has_meta = bool(
+        con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = 'game_meta'").fetchone()[0]
+    )
+    meta_join = "LEFT JOIN game_meta m USING (game_url)" if has_meta else ""
+    meta_cols = (
+        "m.time_class, m.rated, m.base_seconds, m.white_rating, m.black_rating, "
+        "m.white_end, m.black_end, m.eco, m.opening_family, m.opening_variation"
+        if has_meta
+        else "NULL AS time_class, NULL AS rated, NULL AS base_seconds, NULL AS white_rating, "
+        "NULL AS black_rating, NULL AS white_end, NULL AS black_end, NULL AS eco, "
+        "NULL AS opening_family, NULL AS opening_variation"
+    )
 
     # 1-based DuckDB array slice: moves[1:len(moves)-1] excludes ONLY the final move
     query = f"""
@@ -61,6 +75,8 @@ def load_data(username: str):
             time_control,
             accuracy_white,
             accuracy_black,
+            centipawn_scores,
+            {meta_cols},
             CASE WHEN white = '{safe_user}' THEN 'white' ELSE 'black' END AS user_color,
             CASE WHEN white = '{safe_user}' THEN black ELSE white END AS opponent,
             CASE
@@ -68,6 +84,7 @@ def load_data(username: str):
                 ELSE moves
             END AS moves_excl_last
         FROM analyzed_games
+        {meta_join}
         WHERE white = '{safe_user}' OR black = '{safe_user}'
     ),
     user_evals AS (
@@ -109,13 +126,80 @@ def load_data(username: str):
         CASE WHEN user_color = 'white' THEN accuracy_white ELSE accuracy_black END AS user_accuracy,
         CASE WHEN user_color = 'white' THEN accuracy_black ELSE accuracy_white END AS opp_accuracy,
         COALESCE(user_max_eval, 0.0) AS user_max_eval,
-        COALESCE(user_min_eval, 0.0) AS user_min_eval
+        COALESCE(user_min_eval, 0.0) AS user_min_eval,
+        -- Evaluations from the user's perspective (mates count as +/-10)
+        CASE WHEN user_color = 'white' THEN 1 ELSE -1 END * centipawn_scores[-1] AS final_eval,
+        CASE WHEN len(centipawn_scores) >= 24
+             THEN CASE WHEN user_color = 'white' THEN 1 ELSE -1 END * centipawn_scores[24]
+        END AS eval_move12,
+        time_class,
+        rated,
+        base_seconds,
+        CASE WHEN user_color = 'white' THEN white_rating ELSE black_rating END AS user_rating,
+        CASE WHEN user_color = 'white' THEN black_rating ELSE white_rating END AS opp_rating,
+        CASE WHEN user_color = 'white' THEN white_end ELSE black_end END AS user_end,
+        CASE WHEN user_color = 'white' THEN black_end ELSE white_end END AS opp_end,
+        eco,
+        opening_family,
+        opening_variation
     FROM eval_bounds
     ORDER BY date_played DESC
     """
     df = con.execute(query).df()
     con.close()
     return df
+
+
+@st.cache_data(ttl=600, show_spinner="Loading move-level data …")
+def load_user_moves(username: str) -> pd.DataFrame:
+    """One row per move the user played: win-chance lost, error flags and clock data."""
+    con = duckdb.connect(DB_FILE, read_only=True)
+    user = username.strip()
+    df = con.execute(
+        """
+        WITH games AS (
+            SELECT a.game_url, a.moves, m.clocks, m.base_seconds, m.increment,
+                   CASE WHEN a.white = $user THEN 'white' ELSE 'black' END AS user_color
+            FROM analyzed_games a
+            JOIN game_meta m USING (game_url)
+            WHERE a.white = $user OR a.black = $user
+        ),
+        plies AS (
+            SELECT game_url, user_color, clocks, base_seconds, increment,
+                   UNNEST(moves) AS mv,
+                   UNNEST(range(1, len(moves) + 1)) AS ply
+            FROM games
+        )
+        SELECT
+            game_url,
+            ply,
+            mv.side AS side,
+            mv.move = mv.engine_best_move AS is_best,
+            mv.score_before AS score_before,
+            mv.score_after AS score_after,
+            base_seconds,
+            -- Clock when the user started thinking, and after the move (incl. increment)
+            CASE WHEN ply <= 2 THEN base_seconds ELSE clocks[ply - 2] END AS clock_before,
+            clocks[ply] AS clock_after,
+            increment
+        FROM plies
+        WHERE mv.side = user_color
+        """,
+        {"user": user},
+    ).df()
+    con.close()
+
+    sign = np.where(df["side"] == "white", 1.0, -1.0)
+    win_loss = np.maximum(
+        0.0, win_percent(sign * df["score_before"]) - win_percent(sign * df["score_after"])
+    )
+    df["win_loss"] = np.where(df["is_best"], 0.0, win_loss)
+    df["is_blunder"] = df["win_loss"] >= 30
+    df["is_error"] = df["win_loss"] >= 20  # mistake or blunder
+    df["think_time"] = (df["clock_before"] + df["increment"] - df["clock_after"]).clip(lower=0)
+    # Daily games have no real-time clock
+    df.loc[df["base_seconds"].isna(), ["clock_before", "clock_after", "think_time"]] = np.nan
+    return df.drop(columns=["score_before", "score_after", "is_best", "increment"])
 
 
 @st.cache_data(ttl=60)
@@ -296,6 +380,18 @@ if time_controls:
     )
     filtered_df = filtered_df[filtered_df["time_control"].isin(selected_tc)]
 
+has_meta = df["opening_family"].notna().any()
+if has_meta:
+    family_counts = filtered_df["opening_family"].value_counts()
+    selected_openings = st.sidebar.multiselect(
+        "Opening",
+        options=family_counts.index.tolist(),
+        format_func=lambda o: f"{o} ({family_counts[o]})",
+        placeholder="All openings",
+    )
+    if selected_openings:
+        filtered_df = filtered_df[filtered_df["opening_family"].isin(selected_openings)]
+
 # 2. KPIs
 st.markdown("---")
 c1, c2, c3, c4, c5 = st.columns(5)
@@ -318,345 +414,368 @@ c3.metric("Avg Accuracy", f"{filtered_df['user_accuracy'].mean():.1f}%" if total
 c4.metric("Thrown Wins (+2.0)", len(thrown_games), delta=f"-{len(thrown_games)} games", delta_color="inverse")
 c5.metric("Comebacks (-2.0)", len(comeback_games), delta=f"+{len(comeback_games)} games", delta_color="normal")
 
-# 3. Turnaround Drill-Down Tables (mutually exclusive row selection)
+# 3. Tabs
 st.markdown("---")
-st.subheader("🔍 Turnaround Games Overview")
-st.caption("Click any row in either table below to load that game directly into the Move-by-Move Inspector.")
-
-if "inspected_game_url" not in st.session_state:
-    st.session_state.inspected_game_url = None
-if "thrown_key_ver" not in st.session_state:
-    st.session_state.thrown_key_ver = 0
-if "comeback_key_ver" not in st.session_state:
-    st.session_state.comeback_key_ver = 0
-
-
-def on_select_thrown():
-    key = f"thrown_table_{st.session_state.thrown_key_ver}"
-    rows = st.session_state.get(key, {}).get("selection", {}).get("rows", [])
-    if rows:
-        row_idx = rows[0]
-        if row_idx < len(thrown_games):
-            st.session_state.inspected_game_url = thrown_games.iloc[row_idx]["game_url"]
-            st.session_state.game_category = "Thrown Games Only"
-            st.session_state.jump_to_turning_point = True
-            # Deselect any active row in Comeback Wins
-            st.session_state.comeback_key_ver += 1
-
-
-def on_select_comeback():
-    key = f"comeback_table_{st.session_state.comeback_key_ver}"
-    rows = st.session_state.get(key, {}).get("selection", {}).get("rows", [])
-    if rows:
-        row_idx = rows[0]
-        if row_idx < len(comeback_games):
-            st.session_state.inspected_game_url = comeback_games.iloc[row_idx]["game_url"]
-            st.session_state.game_category = "Comeback Games Only"
-            st.session_state.jump_to_turning_point = True
-            # Deselect any active row in Thrown Games
-            st.session_state.thrown_key_ver += 1
-
-
-col_left, col_right = st.columns(2)
-
-with col_left:
-    st.error(f"🚨 Thrown Games ({len(thrown_games)})")
-    if not thrown_games.empty:
-        st.dataframe(
-            thrown_games[
-                [
-                    "date_played",
-                    "opponent",
-                    "user_color",
-                    "user_result",
-                    "user_max_eval",
-                    "user_accuracy",
-                    "game_url",
-                ]
-            ],
-            column_config={
-                "date_played": st.column_config.DateColumn("Date"),
-                "opponent": st.column_config.TextColumn("Opponent"),
-                "user_color": st.column_config.TextColumn("Side"),
-                "user_result": st.column_config.TextColumn("Result"),
-                "user_max_eval": st.column_config.NumberColumn("Peak Eval", format="+%.2f"),
-                "user_accuracy": st.column_config.NumberColumn("Accuracy", format="%.1f%%"),
-                "game_url": st.column_config.LinkColumn("Game Link", display_text="Chess.com"),
-            },
-            hide_index=True,
-            width="stretch",
-            key=f"thrown_table_{st.session_state.thrown_key_ver}",
-            on_select=on_select_thrown,
-            selection_mode="single-row",
-        )
-    else:
-        st.caption("No thrown games in the current filter.")
-
-with col_right:
-    st.success(f"💪 Comeback Wins ({len(comeback_games)})")
-    if not comeback_games.empty:
-        st.dataframe(
-            comeback_games[
-                [
-                    "date_played",
-                    "opponent",
-                    "user_color",
-                    "user_min_eval",
-                    "user_accuracy",
-                    "game_url",
-                ]
-            ],
-            column_config={
-                "date_played": st.column_config.DateColumn("Date"),
-                "opponent": st.column_config.TextColumn("Opponent"),
-                "user_color": st.column_config.TextColumn("Side"),
-                "user_min_eval": st.column_config.NumberColumn("Deepest Deficit", format="%.2f"),
-                "user_accuracy": st.column_config.NumberColumn("Accuracy", format="%.1f%%"),
-                "game_url": st.column_config.LinkColumn("Game Link", display_text="Chess.com"),
-            },
-            hide_index=True,
-            width="stretch",
-            key=f"comeback_table_{st.session_state.comeback_key_ver}",
-            on_select=on_select_comeback,
-            selection_mode="single-row",
-        )
-    else:
-        st.caption("No comeback wins in the current filter.")
-
-# 4. DEEP-DIVE MOVE INSPECTOR WITH CHESSBOARD
-st.markdown("---")
-st.subheader("📊 Interactive Move-by-Move Inspector")
-
-if "game_category" not in st.session_state:
-    st.session_state.game_category = "All Games"
-
-game_category = st.radio(
-    "Filter games list:",
-    ["All Games", "Thrown Games Only", "Comeback Games Only"],
-    horizontal=True,
-    key="game_category",
+tab_review, tab_openings, tab_time, tab_endings, tab_rating = st.tabs(
+    ["🔍 Game Review", "📖 Openings", "⏱️ Time Management", "🏁 Game Endings", "📈 Rating & Opponents"]
 )
 
-if game_category == "Thrown Games Only":
-    selectable_df = thrown_games.copy()
-elif game_category == "Comeback Games Only":
-    selectable_df = comeback_games.copy()
+if has_meta:
+    user_moves_all = load_user_moves(username)
+    filtered_moves = user_moves_all[user_moves_all["game_url"].isin(filtered_df["game_url"])]
+    with tab_openings:
+        insights.render_openings(filtered_df)
+    with tab_time:
+        insights.render_time(filtered_df, filtered_moves)
+    with tab_endings:
+        insights.render_endings(filtered_df)
+    with tab_rating:
+        insights.render_rating(filtered_df)
 else:
-    selectable_df = filtered_df.copy()
+    for tab in (tab_openings, tab_time, tab_endings, tab_rating):
+        with tab:
+            st.info("Game metadata not found. Run `python db.py` (or the pipeline) to build it.")
 
-if selectable_df.empty:
-    st.warning("No games match the selected filter category.")
-else:
-    selectable_df = selectable_df.reset_index(drop=True)
-    selectable_df["label"] = (
-        selectable_df["date_played"].astype(str)
-        + " | vs "
-        + selectable_df["opponent"]
-        + " ("
-        + selectable_df["user_result"].str.upper()
-        + ", Min Deficit: "
-        + selectable_df["user_min_eval"].map("{:+.2f}".format)
-        + ")"
+with tab_review:
+    # 3. Turnaround Drill-Down Tables (mutually exclusive row selection)
+    st.markdown("---")
+    st.subheader("🔍 Turnaround Games Overview")
+    st.caption("Click any row in either table below to load that game directly into the Move-by-Move Inspector.")
+
+    if "inspected_game_url" not in st.session_state:
+        st.session_state.inspected_game_url = None
+    if "thrown_key_ver" not in st.session_state:
+        st.session_state.thrown_key_ver = 0
+    if "comeback_key_ver" not in st.session_state:
+        st.session_state.comeback_key_ver = 0
+
+
+    def on_select_thrown():
+        key = f"thrown_table_{st.session_state.thrown_key_ver}"
+        rows = st.session_state.get(key, {}).get("selection", {}).get("rows", [])
+        if rows:
+            row_idx = rows[0]
+            if row_idx < len(thrown_games):
+                st.session_state.inspected_game_url = thrown_games.iloc[row_idx]["game_url"]
+                st.session_state.game_category = "Thrown Games Only"
+                st.session_state.jump_to_turning_point = True
+                # Deselect any active row in Comeback Wins
+                st.session_state.comeback_key_ver += 1
+
+
+    def on_select_comeback():
+        key = f"comeback_table_{st.session_state.comeback_key_ver}"
+        rows = st.session_state.get(key, {}).get("selection", {}).get("rows", [])
+        if rows:
+            row_idx = rows[0]
+            if row_idx < len(comeback_games):
+                st.session_state.inspected_game_url = comeback_games.iloc[row_idx]["game_url"]
+                st.session_state.game_category = "Comeback Games Only"
+                st.session_state.jump_to_turning_point = True
+                # Deselect any active row in Thrown Games
+                st.session_state.thrown_key_ver += 1
+
+
+    col_left, col_right = st.columns(2)
+
+    with col_left:
+        st.error(f"🚨 Thrown Games ({len(thrown_games)})")
+        if not thrown_games.empty:
+            st.dataframe(
+                thrown_games[
+                    [
+                        "date_played",
+                        "opponent",
+                        "user_color",
+                        "user_result",
+                        "user_max_eval",
+                        "user_accuracy",
+                        "game_url",
+                    ]
+                ],
+                column_config={
+                    "date_played": st.column_config.DateColumn("Date"),
+                    "opponent": st.column_config.TextColumn("Opponent"),
+                    "user_color": st.column_config.TextColumn("Side"),
+                    "user_result": st.column_config.TextColumn("Result"),
+                    "user_max_eval": st.column_config.NumberColumn("Peak Eval", format="+%.2f"),
+                    "user_accuracy": st.column_config.NumberColumn("Accuracy", format="%.1f%%"),
+                    "game_url": st.column_config.LinkColumn("Game Link", display_text="Chess.com"),
+                },
+                hide_index=True,
+                width="stretch",
+                key=f"thrown_table_{st.session_state.thrown_key_ver}",
+                on_select=on_select_thrown,
+                selection_mode="single-row",
+            )
+        else:
+            st.caption("No thrown games in the current filter.")
+
+    with col_right:
+        st.success(f"💪 Comeback Wins ({len(comeback_games)})")
+        if not comeback_games.empty:
+            st.dataframe(
+                comeback_games[
+                    [
+                        "date_played",
+                        "opponent",
+                        "user_color",
+                        "user_min_eval",
+                        "user_accuracy",
+                        "game_url",
+                    ]
+                ],
+                column_config={
+                    "date_played": st.column_config.DateColumn("Date"),
+                    "opponent": st.column_config.TextColumn("Opponent"),
+                    "user_color": st.column_config.TextColumn("Side"),
+                    "user_min_eval": st.column_config.NumberColumn("Deepest Deficit", format="%.2f"),
+                    "user_accuracy": st.column_config.NumberColumn("Accuracy", format="%.1f%%"),
+                    "game_url": st.column_config.LinkColumn("Game Link", display_text="Chess.com"),
+                },
+                hide_index=True,
+                width="stretch",
+                key=f"comeback_table_{st.session_state.comeback_key_ver}",
+                on_select=on_select_comeback,
+                selection_mode="single-row",
+            )
+        else:
+            st.caption("No comeback wins in the current filter.")
+
+    # 4. DEEP-DIVE MOVE INSPECTOR WITH CHESSBOARD
+    st.markdown("---")
+    st.subheader("📊 Interactive Move-by-Move Inspector")
+
+    if "game_category" not in st.session_state:
+        st.session_state.game_category = "All Games"
+
+    game_category = st.radio(
+        "Filter games list:",
+        ["All Games", "Thrown Games Only", "Comeback Games Only"],
+        horizontal=True,
+        key="game_category",
     )
 
-    default_idx = 0
-    if st.session_state.inspected_game_url in selectable_df["game_url"].values:
-        default_idx = int(
-            selectable_df.index[selectable_df["game_url"] == st.session_state.inspected_game_url][0]
+    if game_category == "Thrown Games Only":
+        selectable_df = thrown_games.copy()
+    elif game_category == "Comeback Games Only":
+        selectable_df = comeback_games.copy()
+    else:
+        selectable_df = filtered_df.copy()
+
+    if selectable_df.empty:
+        st.warning("No games match the selected filter category.")
+    else:
+        selectable_df = selectable_df.reset_index(drop=True)
+        selectable_df["label"] = (
+            selectable_df["date_played"].astype(str)
+            + " | vs "
+            + selectable_df["opponent"]
+            + " ("
+            + selectable_df["user_result"].str.upper()
+            + ", Min Deficit: "
+            + selectable_df["user_min_eval"].map("{:+.2f}".format)
+            + ")"
         )
 
-    selected_label = st.selectbox(
-        "Choose a game to inspect:",
-        options=selectable_df["label"].tolist(),
-        index=default_idx,
-    )
-    selected_row = selectable_df[selectable_df["label"] == selected_label].iloc[0]
-    selected_game_url = selected_row["game_url"]
-    st.session_state.inspected_game_url = selected_game_url
+        default_idx = 0
+        if st.session_state.inspected_game_url in selectable_df["game_url"].values:
+            default_idx = int(
+                selectable_df.index[selectable_df["game_url"] == st.session_state.inspected_game_url][0]
+            )
 
-    meta, df_moves = load_game_moves(selected_game_url, username)
-
-    if df_moves is not None and not df_moves.empty:
-        user_moves = df_moves[df_moves["is_user"]]
-        severity_counts = user_moves["severity"].value_counts()
-        n_inacc = int(severity_counts.get("inaccuracy", 0))
-        n_mist = int(severity_counts.get("mistake", 0))
-        n_blund = int(severity_counts.get("blunder", 0))
-        # Mistakes + blunders: what "Next Error" steps through and what table clicks jump to
-        user_errors_df = user_moves[user_moves["is_error"]]
-
-        st.caption(
-            f"**White:** {meta['white']} | **Black:** {meta['black']} | **Result:** {meta['result']} | "
-            f"**Your Accuracy:** {selected_row['user_accuracy']:.1f}% | **Opp Accuracy:** {selected_row['opp_accuracy']:.1f}% | "
-            f"**Your Errors:** {n_blund} blunders · {n_mist} mistakes · {n_inacc} inaccuracies | "
-            f"[Open on Chess.com]({selected_game_url})"
+        selected_label = st.selectbox(
+            "Choose a game to inspect:",
+            options=selectable_df["label"].tolist(),
+            index=default_idx,
         )
+        selected_row = selectable_df[selectable_df["label"] == selected_label].iloc[0]
+        selected_game_url = selected_row["game_url"]
+        st.session_state.inspected_game_url = selected_game_url
 
-        if "move_step" not in st.session_state:
-            st.session_state.move_step = 0
+        meta, df_moves = load_game_moves(selected_game_url, username)
 
-        max_ply = len(df_moves) - 1
+        if df_moves is not None and not df_moves.empty:
+            user_moves = df_moves[df_moves["is_user"]]
+            severity_counts = user_moves["severity"].value_counts()
+            n_inacc = int(severity_counts.get("inaccuracy", 0))
+            n_mist = int(severity_counts.get("mistake", 0))
+            n_blund = int(severity_counts.get("blunder", 0))
+            # Mistakes + blunders: what "Next Error" steps through and what table clicks jump to
+            user_errors_df = user_moves[user_moves["is_error"]]
 
-        # When arriving from a table click, jump to your costliest move (if any)
-        if st.session_state.get("jump_to_turning_point"):
-            st.session_state.jump_to_turning_point = False
-            if not user_errors_df.empty:
-                worst_idx = user_errors_df["win_loss"].idxmax()
-                st.session_state.move_step = int(df_moves.loc[worst_idx, "half_move"])
-            else:
+            st.caption(
+                f"**White:** {meta['white']} | **Black:** {meta['black']} | **Result:** {meta['result']} | "
+                f"**Your Accuracy:** {selected_row['user_accuracy']:.1f}% | **Opp Accuracy:** {selected_row['opp_accuracy']:.1f}% | "
+                f"**Your Errors:** {n_blund} blunders · {n_mist} mistakes · {n_inacc} inaccuracies | "
+                f"[Open on Chess.com]({selected_game_url})"
+            )
+
+            if "move_step" not in st.session_state:
                 st.session_state.move_step = 0
 
-        if st.session_state.move_step > max_ply:
-            st.session_state.move_step = 0
+            max_ply = len(df_moves) - 1
 
-        def step_reset():
-            st.session_state.move_step = 0
+            # When arriving from a table click, jump to your costliest move (if any)
+            if st.session_state.get("jump_to_turning_point"):
+                st.session_state.jump_to_turning_point = False
+                if not user_errors_df.empty:
+                    worst_idx = user_errors_df["win_loss"].idxmax()
+                    st.session_state.move_step = int(df_moves.loc[worst_idx, "half_move"])
+                else:
+                    st.session_state.move_step = 0
 
-        def step_prev():
-            if st.session_state.move_step > 0:
-                st.session_state.move_step -= 1
+            if st.session_state.move_step > max_ply:
+                st.session_state.move_step = 0
 
-        def step_next():
-            if st.session_state.move_step < max_ply:
-                st.session_state.move_step += 1
+            def step_reset():
+                st.session_state.move_step = 0
 
-        def step_next_error():
-            future = user_errors_df[user_errors_df["half_move"] > st.session_state.move_step]
-            if not future.empty:
-                st.session_state.move_step = int(future.iloc[0]["half_move"])
-            elif not user_errors_df.empty:
-                st.session_state.move_step = int(user_errors_df.iloc[0]["half_move"])
+            def step_prev():
+                if st.session_state.move_step > 0:
+                    st.session_state.move_step -= 1
 
-        chart_col, board_col = st.columns([3, 2])
+            def step_next():
+                if st.session_state.move_step < max_ply:
+                    st.session_state.move_step += 1
 
-        with chart_col:
-            btn_col1, btn_col2, btn_col3, btn_col4 = st.columns([1, 1, 1, 1.4])
-            btn_col1.button("⏮ Reset", on_click=step_reset, width="stretch")
-            btn_col2.button("◀ Prev", on_click=step_prev, width="stretch")
-            btn_col3.button("Next ▶", on_click=step_next, width="stretch")
-            btn_col4.button(
-                "⚠️ Next Error",
-                on_click=step_next_error,
-                disabled=user_errors_df.empty,
-                help="Jump to your next mistake or blunder",
-                width="stretch",
-            )
+            def step_next_error():
+                future = user_errors_df[user_errors_df["half_move"] > st.session_state.move_step]
+                if not future.empty:
+                    st.session_state.move_step = int(future.iloc[0]["half_move"])
+                elif not user_errors_df.empty:
+                    st.session_state.move_step = int(user_errors_df.iloc[0]["half_move"])
 
-            st.slider(
-                "Move Navigation",
-                min_value=0,
-                max_value=max_ply,
-                key="move_step",
-            )
+            chart_col, board_col = st.columns([3, 2])
 
-            curr_row = df_moves.iloc[st.session_state.move_step]
-
-            fig_eval = go.Figure()
-
-            fig_eval.add_trace(
-                go.Scatter(
-                    x=df_moves["half_move"],
-                    y=df_moves["score_clamped"],
-                    mode="lines",
-                    name="Eval",
-                    line=dict(color="#2b5c8f", width=2),
-                    text=df_moves["move_label"],
-                    hovertemplate="<b>%{text}</b><br>Eval: %{y:+.2f}<extra></extra>",
+            with chart_col:
+                btn_col1, btn_col2, btn_col3, btn_col4 = st.columns([1, 1, 1, 1.4])
+                btn_col1.button("⏮ Reset", on_click=step_reset, width="stretch")
+                btn_col2.button("◀ Prev", on_click=step_prev, width="stretch")
+                btn_col3.button("Next ▶", on_click=step_next, width="stretch")
+                btn_col4.button(
+                    "⚠️ Next Error",
+                    on_click=step_next_error,
+                    disabled=user_errors_df.empty,
+                    help="Jump to your next mistake or blunder",
+                    width="stretch",
                 )
-            )
 
-            for severity in ("inaccuracy", "mistake", "blunder"):
-                sev_df = user_moves[user_moves["severity"] == severity]
-                if sev_df.empty:
-                    continue
-                style = SEVERITY_STYLE[severity]
+                st.slider(
+                    "Move Navigation",
+                    min_value=0,
+                    max_value=max_ply,
+                    key="move_step",
+                )
+
+                curr_row = df_moves.iloc[st.session_state.move_step]
+
+                fig_eval = go.Figure()
+
                 fig_eval.add_trace(
                     go.Scatter(
-                        x=sev_df["half_move"],
-                        y=sev_df["score_clamped"],
-                        mode="markers",
-                        name=f"{severity.capitalize()} ({style['icon']})",
-                        marker=dict(color=style["color"], size=style["size"], symbol=style["symbol"]),
-                        text=sev_df["move_label"] + style["icon"],
-                        customdata=sev_df[["win_loss", "best_san"]].fillna("—").values,
-                        hovertemplate=(
-                            "<b>%{text}</b><br>Win chance lost: %{customdata[0]:.0f}%"
-                            "<br>Best: %{customdata[1]}<extra></extra>"
-                        ),
+                        x=df_moves["half_move"],
+                        y=df_moves["score_clamped"],
+                        mode="lines",
+                        name="Eval",
+                        line=dict(color="#2b5c8f", width=2),
+                        text=df_moves["move_label"],
+                        hovertemplate="<b>%{text}</b><br>Eval: %{y:+.2f}<extra></extra>",
                     )
                 )
 
-            fig_eval.add_trace(
-                go.Scatter(
-                    x=[curr_row["half_move"]],
-                    y=[curr_row["score_clamped"]],
-                    mode="markers",
-                    name="Selected Position",
-                    marker=dict(color="gold", size=14, symbol="circle"),
-                    showlegend=False,
+                for severity in ("inaccuracy", "mistake", "blunder"):
+                    sev_df = user_moves[user_moves["severity"] == severity]
+                    if sev_df.empty:
+                        continue
+                    style = SEVERITY_STYLE[severity]
+                    fig_eval.add_trace(
+                        go.Scatter(
+                            x=sev_df["half_move"],
+                            y=sev_df["score_clamped"],
+                            mode="markers",
+                            name=f"{severity.capitalize()} ({style['icon']})",
+                            marker=dict(color=style["color"], size=style["size"], symbol=style["symbol"]),
+                            text=sev_df["move_label"] + style["icon"],
+                            customdata=sev_df[["win_loss", "best_san"]].fillna("—").values,
+                            hovertemplate=(
+                                "<b>%{text}</b><br>Win chance lost: %{customdata[0]:.0f}%"
+                                "<br>Best: %{customdata[1]}<extra></extra>"
+                            ),
+                        )
+                    )
+
+                fig_eval.add_trace(
+                    go.Scatter(
+                        x=[curr_row["half_move"]],
+                        y=[curr_row["score_clamped"]],
+                        mode="markers",
+                        name="Selected Position",
+                        marker=dict(color="gold", size=14, symbol="circle"),
+                        showlegend=False,
+                    )
                 )
-            )
 
-            fig_eval.add_hline(y=0, line_dash="dash", line_color="gray")
-            fig_eval.update_layout(
-                title="Evaluation Curve",
-                xaxis_title="Move Progress (Ply)",
-                yaxis_title="Advantage (+ User / - Opponent)",
-                yaxis=dict(range=[-10.5, 10.5]),
-                height=380,
-                margin=dict(l=20, r=20, t=40, b=20),
-            )
-
-            st.plotly_chart(fig_eval, width="stretch")
-
-        with board_col:
-            show_best = st.toggle(
-                "Show best move on errors",
-                value=True,
-                help="For inaccuracies, mistakes and blunders, show the position before the move: "
-                "red arrow = move played, green arrow = engine's choice.",
-            )
-            severity = curr_row["severity"]
-            explain = show_best and severity is not None and curr_row["best_move"] is not None
-
-            if explain:
-                icon = SEVERITY_STYLE[severity]["icon"]
-                st.markdown(f"#### Position before: **{curr_row['move_label']}{icon}**")
-                svg_html = render_svg_board(
-                    fen=curr_row["fen_before"],
-                    orientation=meta["user_color"],
-                    arrows=[
-                        chess.svg.Arrow(
-                            curr_row["last_move"].from_square,
-                            curr_row["last_move"].to_square,
-                            color="#d62728cc",
-                        ),
-                        chess.svg.Arrow(
-                            curr_row["best_move"].from_square,
-                            curr_row["best_move"].to_square,
-                            color="#2ca02ccc",
-                        ),
-                    ],
+                fig_eval.add_hline(y=0, line_dash="dash", line_color="gray")
+                fig_eval.update_layout(
+                    title="Evaluation Curve",
+                    xaxis_title="Move Progress (Ply)",
+                    yaxis_title="Advantage (+ User / - Opponent)",
+                    yaxis=dict(range=[-10.5, 10.5]),
+                    height=380,
+                    margin=dict(l=20, r=20, t=40, b=20),
                 )
-            else:
-                st.markdown(f"#### Position after: **{curr_row['move_label']}**")
-                svg_html = render_svg_board(
-                    fen=curr_row["fen"],
-                    orientation=meta["user_color"],
-                    last_move=curr_row["last_move"],
-                )
-            st.markdown(svg_html, unsafe_allow_html=True)
 
-            details = (
-                f"**Eval:** `{curr_row['score_raw']:+.2f}` | "
-                f"**Move Accuracy:** `{curr_row['accuracy']:.1f}%`"
-            )
-            if severity is not None:
-                who = "You" if curr_row["is_user"] else "Opponent"
-                details += (
-                    f"\n\n**{severity.capitalize()}** ({who}): **{curr_row['san']}** cost "
-                    f"`{curr_row['win_loss']:.0f}%` win chance"
-                    + (f" — best was **{curr_row['best_san']}**" if curr_row["best_san"] else "")
+                st.plotly_chart(fig_eval, width="stretch")
+
+            with board_col:
+                show_best = st.toggle(
+                    "Show best move on errors",
+                    value=True,
+                    help="For inaccuracies, mistakes and blunders, show the position before the move: "
+                    "red arrow = move played, green arrow = engine's choice.",
                 )
-            box = {"blunder": st.error, "mistake": st.warning}.get(severity, st.info)
-            box(details)
+                severity = curr_row["severity"]
+                explain = show_best and severity is not None and curr_row["best_move"] is not None
+
+                if explain:
+                    icon = SEVERITY_STYLE[severity]["icon"]
+                    st.markdown(f"#### Position before: **{curr_row['move_label']}{icon}**")
+                    svg_html = render_svg_board(
+                        fen=curr_row["fen_before"],
+                        orientation=meta["user_color"],
+                        arrows=[
+                            chess.svg.Arrow(
+                                curr_row["last_move"].from_square,
+                                curr_row["last_move"].to_square,
+                                color="#d62728cc",
+                            ),
+                            chess.svg.Arrow(
+                                curr_row["best_move"].from_square,
+                                curr_row["best_move"].to_square,
+                                color="#2ca02ccc",
+                            ),
+                        ],
+                    )
+                else:
+                    st.markdown(f"#### Position after: **{curr_row['move_label']}**")
+                    svg_html = render_svg_board(
+                        fen=curr_row["fen"],
+                        orientation=meta["user_color"],
+                        last_move=curr_row["last_move"],
+                    )
+                st.markdown(svg_html, unsafe_allow_html=True)
+
+                details = (
+                    f"**Eval:** `{curr_row['score_raw']:+.2f}` | "
+                    f"**Move Accuracy:** `{curr_row['accuracy']:.1f}%`"
+                )
+                if severity is not None:
+                    who = "You" if curr_row["is_user"] else "Opponent"
+                    details += (
+                        f"\n\n**{severity.capitalize()}** ({who}): **{curr_row['san']}** cost "
+                        f"`{curr_row['win_loss']:.0f}%` win chance"
+                        + (f" — best was **{curr_row['best_san']}**" if curr_row["best_san"] else "")
+                    )
+                box = {"blunder": st.error, "mistake": st.warning}.get(severity, st.info)
+                box(details)
