@@ -33,6 +33,40 @@ END_LABELS = {
 WINNING, LOSING = 2.0, -2.0  # eval thresholds (pawns, user's perspective)
 
 
+def _tc_parts(tc: str) -> tuple[str, float, float]:
+    """'180+2' -> ('Blitz', 180, 2). Class uses Chess.com's rule: base + 40 × increment."""
+    if not tc or not isinstance(tc, str):
+        return "Unknown", float("inf"), 0.0
+    if "/" in tc:  # daily: "1/86400" = seconds per move
+        return "Daily", float(tc.split("/")[1]), 0.0
+    base_s, _, inc_s = tc.partition("+")
+    try:
+        base, inc = float(base_s), float(inc_s or 0)
+    except ValueError:
+        return "Unknown", float("inf"), 0.0
+    estimate = base + 40 * inc
+    cls = "Bullet" if estimate < 180 else "Blitz" if estimate < 600 else "Rapid"
+    return cls, base, inc
+
+
+def format_time_control(tc: str) -> str:
+    """Readable label, e.g. 'Blitz · 3 min', 'Bullet · 1 min + 1s', 'Daily · 3 days/move'."""
+    cls, base, inc = _tc_parts(tc)
+    if cls == "Unknown":
+        return str(tc) if tc else "Unknown"
+    if cls == "Daily":
+        days = base / 86400
+        return f"Daily · {days:g} day{'s' if days != 1 else ''}/move"
+    clock = f"{base:g}s" if base < 60 else f"{base / 60:g} min"
+    return f"{cls} · {clock}" + (f" + {inc:g}s" if inc else "")
+
+
+def time_control_sort_key(tc: str) -> tuple:
+    cls, base, inc = _tc_parts(tc)
+    order = ["Bullet", "Blitz", "Rapid", "Daily", "Unknown"]
+    return order.index(cls), base, inc
+
+
 def _layout(fig: go.Figure, title: str, height: int = 360, **kwargs) -> go.Figure:
     fig.update_layout(
         title=title,
@@ -251,10 +285,13 @@ def render_time(games: pd.DataFrame, moves: pd.DataFrame):
         return
 
     tc_counts = clocked["time_control"].value_counts()
+    most_played = tc_counts.index[0]
+    options = sorted(tc_counts.index, key=time_control_sort_key)
     tc = st.selectbox(
         "Time control (clock figures only make sense within one)",
-        options=tc_counts.index.tolist(),
-        format_func=lambda t: f"{t} ({tc_counts[t]} games)",
+        options=options,
+        index=options.index(most_played),
+        format_func=lambda t: f"{format_time_control(t)}  ({tc_counts[t]:,} games)",
         key="time_tc",
     )
     tc_games = clocked[clocked["time_control"] == tc]
@@ -391,6 +428,7 @@ def render_endings(games: pd.DataFrame):
     st.markdown("##### Points left on the board")
     st.caption("Losses and draws where the final position was not lost: the cheapest points to win back.")
     wasted = pd.concat([timeouts_ok, resigned_ok, drawn_won]).sort_values("date_played", ascending=False)
+    wasted["time_control"] = wasted["time_control"].map(format_time_control)
     if wasted.empty:
         st.caption("None in the current filter. 🎉")
     else:

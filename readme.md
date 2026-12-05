@@ -130,10 +130,16 @@ chess/
 ├── analyse.py         # Stockfish analysis logic
 ├── db.py              # Syncs output JSONs into DuckDB
 ├── run.py             # Pipeline orchestrator
-├── dashboard.py       # Streamlit interactive dashboard
+├── dashboard.py       # Streamlit interactive dashboard (game review + tabs below)
+├── insights.py        # Openings, time management, endings, rating tabs
+├── trends.py          # Mistake patterns, game phases, trends over time
+├── puzzles.py         # Spaced-repetition puzzles from your own mistakes
+├── metrics.py         # Win-chance maths and blunder-pattern detection
+├── chessboard.py      # SVG board rendering
 ├── requirements.txt
 ├── stockfish/         # Downloaded Stockfish binary (Windows setup)
 ├── data/              # Raw game JSON from Chess.com (auto-created)
 ├── output/            # Per-game analysis JSON (auto-created)
-└── chess_pipeline.db  # DuckDB database for dashboard (auto-created)
+├── chess_pipeline.db  # DuckDB database for dashboard (auto-created)
+└── training.sqlite3   # Your puzzle progress (auto-created, not rebuilt by the pipeline)
 ```

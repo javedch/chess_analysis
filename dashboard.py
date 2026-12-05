@@ -1,4 +1,5 @@
-import base64
+from datetime import timedelta
+
 import chess
 import chess.svg
 import duckdb
@@ -8,6 +9,10 @@ import plotly.graph_objects as go
 import streamlit as st
 from config import CHESS_COM_USERNAME
 import insights
+from chessboard import lichess_analysis_url, render_svg_board
+import puzzles
+import trends
+from metrics import PATTERNS, classify_move, win_percent
 
 # --- PAGE SETUP ---
 st.set_page_config(
@@ -18,8 +23,6 @@ st.set_page_config(
 
 DB_FILE = "chess_pipeline.db"
 
-# Move classification by drop in win probability (same thresholds as Lichess)
-SEVERITY_THRESHOLDS = [("blunder", 30.0), ("mistake", 20.0), ("inaccuracy", 10.0)]
 SEVERITY_STYLE = {
     "blunder": dict(color="#d62728", symbol="x", size=11, icon="??"),
     "mistake": dict(color="#ff7f0e", symbol="diamond", size=9, icon="?"),
@@ -27,18 +30,8 @@ SEVERITY_STYLE = {
 }
 
 
-def win_percent(pawns):
-    """Winning chances (0-100) for the side whose perspective `pawns` is in (Lichess model).
-    Works on scalars and numpy arrays."""
-    cp = np.clip(np.asarray(pawns, dtype=float) * 100.0, -1000.0, 1000.0)
-    return 50.0 + 50.0 * (2.0 / (1.0 + np.exp(-0.00368208 * cp)) - 1.0)
-
-
-def classify_move(win_loss: float) -> str | None:
-    for label, threshold in SEVERITY_THRESHOLDS:
-        if win_loss >= threshold:
-            return label
-    return None
+def _has_table(con: duckdb.DuckDBPyConnection, name: str) -> bool:
+    return bool(con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = ?", [name]).fetchone()[0])
 
 
 def _sql_escape(value: str) -> str:
@@ -50,9 +43,7 @@ def load_data(username: str):
     """Query DuckDB and normalize evaluations relative to target user, strictly filtering checkmate artifacts."""
     safe_user = _sql_escape(username.strip())
     con = duckdb.connect(DB_FILE, read_only=True)
-    has_meta = bool(
-        con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = 'game_meta'").fetchone()[0]
-    )
+    has_meta = _has_table(con, "game_meta")
     meta_join = "LEFT JOIN game_meta m USING (game_url)" if has_meta else ""
     meta_cols = (
         "m.time_class, m.rated, m.base_seconds, m.white_rating, m.black_rating, "
@@ -152,11 +143,14 @@ def load_data(username: str):
 
 @st.cache_data(ttl=600, show_spinner="Loading move-level data …")
 def load_user_moves(username: str) -> pd.DataFrame:
-    """One row per move the user played: win-chance lost, error flags and clock data."""
+    """One row per move the user played: win-chance lost, error flags, phase, pattern and clock data."""
     con = duckdb.connect(DB_FILE, read_only=True)
     user = username.strip()
+    has_errors = _has_table(con, "move_errors")
+    pattern_join = "LEFT JOIN move_errors e USING (game_url, ply)" if has_errors else ""
+    pattern_col = "e.pattern" if has_errors else "NULL"
     df = con.execute(
-        """
+        f"""
         WITH games AS (
             SELECT a.game_url, a.moves, m.clocks, m.base_seconds, m.increment,
                    CASE WHEN a.white = $user THEN 'white' ELSE 'black' END AS user_color
@@ -177,12 +171,22 @@ def load_user_moves(username: str) -> pd.DataFrame:
             mv.move = mv.engine_best_move AS is_best,
             mv.score_before AS score_before,
             mv.score_after AS score_after,
+            mv.move_accuracy AS move_accuracy,
+            -- Phase: endgame once 6 or fewer queens/rooks/minors remain, opening = first 10 moves
+            CASE
+                WHEN length(regexp_replace(split_part(mv.fen_before, ' ', 1), '[^qrbnQRBN]', '', 'g')) <= 6
+                    THEN 'Endgame'
+                WHEN ply <= 20 THEN 'Opening'
+                ELSE 'Middlegame'
+            END AS phase,
+            {pattern_col} AS pattern,
             base_seconds,
             -- Clock when the user started thinking, and after the move (incl. increment)
             CASE WHEN ply <= 2 THEN base_seconds ELSE clocks[ply - 2] END AS clock_before,
             clocks[ply] AS clock_after,
             increment
         FROM plies
+        {pattern_join}
         WHERE mv.side = user_color
         """,
         {"user": user},
@@ -213,6 +217,11 @@ def load_game_moves(game_url: str, username: str):
     WHERE game_url = '{safe_url}'
     """
     res = con.execute(query).fetchone()
+    patterns = {}
+    if _has_table(con, "move_errors"):
+        patterns = dict(
+            con.execute("SELECT ply, pattern FROM move_errors WHERE game_url = ?", [game_url]).fetchall()
+        )
     con.close()
 
     if not res or not res[3]:
@@ -237,6 +246,7 @@ def load_game_moves(game_url: str, username: str):
             "win_loss": 0.0,
             "accuracy": 100.0,
             "severity": None,
+            "pattern": None,
             "is_error": False,
             "is_blunder": False,
             "fen": board.fen(),
@@ -296,6 +306,7 @@ def load_game_moves(game_url: str, username: str):
                 "win_loss": win_loss,
                 "accuracy": m.get("move_accuracy", 100.0),
                 "severity": severity,
+                "pattern": patterns.get(idx) if severity in ("mistake", "blunder") else None,
                 "is_error": severity in ("mistake", "blunder"),
                 "is_blunder": severity == "blunder",
                 "fen": board.fen(),
@@ -308,29 +319,6 @@ def load_game_moves(game_url: str, username: str):
     df_moves = pd.DataFrame(move_data)
     meta = {"white": white, "black": black, "result": result, "user_color": user_color}
     return meta, df_moves
-
-
-def render_svg_board(
-    fen: str,
-    orientation: str = "white",
-    last_move: chess.Move = None,
-    arrows: list | None = None,
-) -> str:
-    """Render a clean SVG chessboard from FEN notation."""
-    board = chess.Board(fen)
-    flipped = orientation == "black"
-    svg_data = chess.svg.board(
-        board=board,
-        flipped=flipped,
-        lastmove=last_move,
-        arrows=arrows or [],
-        size=400,
-    )
-    b64 = base64.b64encode(svg_data.encode("utf-8")).decode("utf-8")
-    return (
-        f'<img src="data:image/svg+xml;base64,{b64}" '
-        f'style="width:100%; max-width:400px; display:block; margin:auto;" />'
-    )
 
 
 # --- MAIN DASHBOARD ---
@@ -358,7 +346,9 @@ date_range = st.sidebar.date_input(
     "Select Date Interval",
     value=(min_date, max_date),
     min_value=min_date,
-    max_value=max_date,
+    # One day of headroom: the browser date picker compares the picked date (with time of
+    # day) against max_value at midnight, so picking max_date itself was rejected.
+    max_value=max_date + timedelta(days=1),
 )
 
 filtered_df = df.copy()
@@ -373,12 +363,16 @@ color_filter = st.sidebar.multiselect(
 )
 filtered_df = filtered_df[filtered_df["user_color"].isin(color_filter)]
 
-time_controls = sorted(filtered_df["time_control"].dropna().unique().tolist())
-if time_controls:
+tc_counts = filtered_df["time_control"].value_counts()
+if not tc_counts.empty:
     selected_tc = st.sidebar.multiselect(
-        "Time Control", options=time_controls, default=time_controls
+        "Time Control",
+        options=sorted(tc_counts.index, key=insights.time_control_sort_key),
+        format_func=lambda t: f"{insights.format_time_control(t)} ({tc_counts[t]:,})",
+        placeholder="All time controls",
     )
-    filtered_df = filtered_df[filtered_df["time_control"].isin(selected_tc)]
+    if selected_tc:
+        filtered_df = filtered_df[filtered_df["time_control"].isin(selected_tc)]
 
 has_meta = df["opening_family"].notna().any()
 if has_meta:
@@ -416,13 +410,25 @@ c5.metric("Comebacks (-2.0)", len(comeback_games), delta=f"+{len(comeback_games)
 
 # 3. Tabs
 st.markdown("---")
-tab_review, tab_openings, tab_time, tab_endings, tab_rating = st.tabs(
-    ["🔍 Game Review", "📖 Openings", "⏱️ Time Management", "🏁 Game Endings", "📈 Rating & Opponents"]
+tab_review, tab_puzzles, tab_patterns, tab_openings, tab_time, tab_endings, tab_rating = st.tabs(
+    [
+        "🔍 Game Review",
+        "🧩 Puzzles",
+        "🧠 Mistakes & Trends",
+        "📖 Openings",
+        "⏱️ Time Management",
+        "🏁 Game Endings",
+        "📈 Rating & Opponents",
+    ]
 )
 
 if has_meta:
     user_moves_all = load_user_moves(username)
     filtered_moves = user_moves_all[user_moves_all["game_url"].isin(filtered_df["game_url"])]
+    with tab_puzzles:
+        puzzles.render_puzzles(filtered_df, filtered_moves, DB_FILE)
+    with tab_patterns:
+        trends.render_trends(filtered_df, filtered_moves)
     with tab_openings:
         insights.render_openings(filtered_df)
     with tab_time:
@@ -432,7 +438,7 @@ if has_meta:
     with tab_rating:
         insights.render_rating(filtered_df)
 else:
-    for tab in (tab_openings, tab_time, tab_endings, tab_rating):
+    for tab in (tab_puzzles, tab_patterns, tab_openings, tab_time, tab_endings, tab_rating):
         with tab:
             st.info("Game metadata not found. Run `python db.py` (or the pipeline) to build it.")
 
@@ -777,5 +783,13 @@ with tab_review:
                         f"`{curr_row['win_loss']:.0f}%` win chance"
                         + (f" — best was **{curr_row['best_san']}**" if curr_row["best_san"] else "")
                     )
+                    if curr_row["pattern"]:
+                        details += f"\n\n**Pattern:** {curr_row['pattern']} — {PATTERNS[curr_row['pattern']]}"
                 box = {"blunder": st.error, "mistake": st.warning}.get(severity, st.info)
                 box(details)
+                analysis_fen = curr_row["fen_before"] if explain else curr_row["fen"]
+                st.link_button(
+                    "🔬 Analyse this position on Lichess",
+                    lichess_analysis_url(analysis_fen, meta["user_color"]),
+                    width="stretch",
+                )

@@ -5,8 +5,10 @@ import json
 import re
 
 import duckdb
+import numpy as np
 import pandas as pd
 from config import DATA_DIR, OUTPUT_DIR
+from metrics import classify_move, tag_error, win_percent
 
 DB_FILE = "chess_pipeline.db"
 
@@ -68,6 +70,7 @@ def sync_duckdb():
     print(f"  ✓ Inserted {inserted_count} new games into '{DB_FILE}' (Total: {total_count}).")
 
     sync_game_meta(con)
+    sync_move_errors(con)
     con.close()
 
 
@@ -170,6 +173,72 @@ def sync_game_meta(con: duckdb.DuckDBPyConnection):
         con.execute("INSERT INTO game_meta SELECT * FROM meta_df")
     total = con.execute("SELECT COUNT(*) FROM game_meta").fetchone()[0]
     print(f"  ✓ Game metadata: {len(rows)} new rows (Total: {total}).")
+
+# ── Mistakes and blunders (both sides), tagged with a pattern, for puzzles & trends ──
+
+def sync_move_errors(con: duckdb.DuckDBPyConnection):
+    """Tag every mistake/blunder in games not scanned yet. Only reads stored analysis."""
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS move_errors (
+            game_url VARCHAR,
+            ply INTEGER,
+            side VARCHAR,
+            severity VARCHAR,
+            win_loss DOUBLE,
+            pattern VARCHAR,
+            fen_before VARCHAR,
+            move VARCHAR,
+            best_move VARCHAR,
+            prev_move VARCHAR,
+            mover_before DOUBLE,
+            mover_after DOUBLE,
+            PRIMARY KEY (game_url, ply)
+        )
+    """)
+    con.execute("CREATE TABLE IF NOT EXISTS move_errors_scanned (game_url VARCHAR PRIMARY KEY)")
+
+    df = con.execute("""
+        WITH todo AS (
+            SELECT game_url, moves FROM analyzed_games
+            WHERE game_url NOT IN (SELECT game_url FROM move_errors_scanned)
+        ),
+        plies AS (
+            SELECT game_url, moves, UNNEST(moves) AS mv, UNNEST(range(1, len(moves) + 1)) AS ply
+            FROM todo
+        )
+        SELECT game_url, ply, mv.side AS side, mv.fen_before AS fen_before, mv.move AS move,
+               mv.engine_best_move AS best_move,
+               CASE WHEN ply > 1 THEN moves[ply - 1].move END AS prev_move,
+               mv.score_before AS score_before, mv.score_after AS score_after
+        FROM plies
+    """).df()
+    scanned = df["game_url"].unique()
+
+    if not df.empty:
+        sign = np.where(df["side"] == "white", 1.0, -1.0)
+        df["mover_before"] = sign * df["score_before"]
+        df["mover_after"] = sign * df["score_after"]
+        loss = np.maximum(0.0, win_percent(df["mover_before"]) - win_percent(df["mover_after"]))
+        df["win_loss"] = np.where(df["move"] == df["best_move"], 0.0, loss)
+        errors = df[df["win_loss"] >= 20].copy()
+        errors["severity"] = errors["win_loss"].map(classify_move)
+        errors["pattern"] = [
+            tag_error(r.fen_before, r.move, r.best_move, r.mover_before, r.mover_after)
+            for r in errors.itertuples()
+        ]
+        errors = errors[[
+            "game_url", "ply", "side", "severity", "win_loss", "pattern", "fen_before",
+            "move", "best_move", "prev_move", "mover_before", "mover_after",
+        ]]
+        con.execute("INSERT INTO move_errors SELECT * FROM errors")
+    else:
+        errors = df
+
+    scanned_df = pd.DataFrame({"game_url": scanned})  # noqa: F841 — referenced in SQL
+    con.execute("INSERT INTO move_errors_scanned SELECT game_url FROM scanned_df")
+    total = con.execute("SELECT COUNT(*) FROM move_errors").fetchone()[0]
+    print(f"  ✓ Mistakes/blunders tagged: {len(errors)} new (Total: {total}).")
+
 
 if __name__ == "__main__":
     sync_duckdb()
