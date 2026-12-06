@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import date, timedelta
 
 import chess
 import chess.svg
@@ -346,9 +346,10 @@ date_range = st.sidebar.date_input(
     "Select Date Interval",
     value=(min_date, max_date),
     min_value=min_date,
-    # One day of headroom: the browser date picker compares the picked date (with time of
-    # day) against max_value at midnight, so picking max_date itself was rejected.
-    max_value=max_date + timedelta(days=1),
+    # Don't cap at the newest game: the picker rejects anything past max_value, so choosing
+    # today (or any day after the last sync) failed. Allow up to a week past today; filtering
+    # to dates with no games is harmless.
+    max_value=max(max_date, date.today()) + timedelta(days=7),
 )
 
 filtered_df = df.copy()
