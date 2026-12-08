@@ -1,3 +1,6 @@
+import subprocess
+import sys
+from pathlib import Path
 from datetime import date, timedelta
 
 import chess
@@ -21,6 +24,7 @@ st.set_page_config(
     layout="wide",
 )
 
+APP_DIR = Path(__file__).resolve().parent
 DB_FILE = "chess_pipeline.db"
 
 SEVERITY_STYLE = {
@@ -521,12 +525,56 @@ def render_move_inspector(selected_game_url: str, selected_row: pd.Series, usern
             )
 
 
+def run_pipeline(skip_download: bool) -> bool:
+    """Run run.py in a subprocess, streaming its output into the page. Returns True on success."""
+    cmd = [sys.executable, "-u", "run.py"]
+    if skip_download:
+        cmd.append("--no-download")
+    with st.status("Refreshing data …", expanded=True) as status:
+        log_box = st.empty()
+        lines: list[str] = []
+        proc = subprocess.Popen(
+            cmd,
+            cwd=APP_DIR,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        for line in proc.stdout:
+            lines.append(line.rstrip("\n"))
+            log_box.code("\n".join(lines[-40:]), language=None)
+        proc.wait()
+        if proc.returncode == 0:
+            status.update(label="Data refreshed", state="complete", expanded=False)
+            return True
+        status.update(label=f"Pipeline failed (exit code {proc.returncode})", state="error")
+        return False
+
+
+def render_refresh_controls() -> None:
+    """Sidebar controls to rerun the pipeline or just reload the cached DB queries."""
+    st.sidebar.subheader("Data")
+    skip_download = st.sidebar.checkbox(
+        "Skip Chess.com download", value=False, help="Only analyse/sync games already in data/"
+    )
+    col_run, col_reload = st.sidebar.columns(2)
+    if col_run.button("🔄 Refresh", help="Download new games, analyse them and sync the database"):
+        if run_pipeline(skip_download):
+            st.cache_data.clear()
+            st.rerun()
+    if col_reload.button("Reload", help="Re-read the database without running the pipeline"):
+        st.cache_data.clear()
+        st.rerun()
+
+
 # --- MAIN DASHBOARD ---
 st.title("♟️ Personal Chess Insights")
 
 # 1. Sidebar Filters
 st.sidebar.header("Pipeline Settings")
 username = st.sidebar.text_input("User", value=CHESS_COM_USERNAME)
+render_refresh_controls()
 
 try:
     df = load_data(username)
