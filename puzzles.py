@@ -133,6 +133,8 @@ def _evaluate_answer(fen: str, answer: chess.Move) -> float | None:
     board = chess.Board(fen)
     mover = board.turn
     board.push(answer)
+    if board.is_checkmate():  # the engine's "mate 0" has no sign; the mover has won
+        return MATE_PAWNS
     info = _analyse(board)
     return None if info is None else _mover_pawns(info["score"], mover)
 

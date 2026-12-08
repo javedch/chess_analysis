@@ -69,8 +69,13 @@ def analyse_game(pgn_text: str, engine: chess.engine.SimpleEngine) -> dict:
         board.push(move)
 
         # Eval AFTER move (still White's perspective — no negation)
-        info_after = engine.analyse(board, chess.engine.Limit(depth=STOCKFISH_DEPTH))
-        score_after = _score_to_pawns(info_after["score"])
+        if board.is_checkmate():
+            # Stockfish reports a mated position as "mate 0", which carries no sign and
+            # would read as the mover losing. The mover just won.
+            score_after = MAX_MATE_PAWNS if turn == chess.WHITE else -MAX_MATE_PAWNS
+        else:
+            info_after = engine.analyse(board, chess.engine.Limit(depth=STOCKFISH_DEPTH))
+            score_after = _score_to_pawns(info_after["score"])
 
         # Penalty in pawns — always >= 0, from the moving side's perspective
         if turn == chess.WHITE:
