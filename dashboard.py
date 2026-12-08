@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -38,12 +39,21 @@ def _has_table(con: duckdb.DuckDBPyConnection, name: str) -> bool:
     return bool(con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = ?", [name]).fetchone()[0])
 
 
+def db_version() -> float:
+    """Last-modified time of the DuckDB file (and its WAL). Passed to the cached loaders so
+    their cache is invalidated exactly when the pipeline writes, instead of on a timer."""
+    return max(
+        (os.path.getmtime(f) for f in (DB_FILE, DB_FILE + ".wal") if os.path.exists(f)),
+        default=0.0,
+    )
+
+
 def _sql_escape(value: str) -> str:
     return value.replace("'", "''")
 
 
-@st.cache_data(ttl=60)
-def load_data(username: str):
+@st.cache_data(max_entries=4)
+def load_data(username: str, db_version: float):
     """Query DuckDB and normalize evaluations relative to target user, strictly filtering checkmate artifacts."""
     safe_user = _sql_escape(username.strip())
     con = duckdb.connect(DB_FILE, read_only=True)
@@ -145,8 +155,8 @@ def load_data(username: str):
     return df
 
 
-@st.cache_data(ttl=600, show_spinner="Loading move-level data …")
-def load_user_moves(username: str) -> pd.DataFrame:
+@st.cache_data(max_entries=4, show_spinner="Loading move-level data …")
+def load_user_moves(username: str, db_version: float) -> pd.DataFrame:
     """One row per move the user played: win-chance lost, error flags, phase, pattern and clock data."""
     con = duckdb.connect(DB_FILE, read_only=True)
     user = username.strip()
@@ -210,8 +220,8 @@ def load_user_moves(username: str) -> pd.DataFrame:
     return df.drop(columns=["score_before", "score_after", "is_best", "increment"])
 
 
-@st.cache_data(ttl=60)
-def load_game_moves(game_url: str, username: str):
+@st.cache_data(max_entries=200)
+def load_game_moves(game_url: str, username: str, db_version: float):
     """Fetch move-by-move analysis and reconstruct board states using python-chess."""
     safe_url = _sql_escape(game_url)
     con = duckdb.connect(DB_FILE, read_only=True)
@@ -329,7 +339,7 @@ def load_game_moves(game_url: str, username: str):
 def render_move_inspector(selected_game_url: str, selected_row: pd.Series, username: str):
     """Eval chart + board for one game. A fragment, so stepping through moves reruns only
     this section instead of the whole app (all the other tabs took ~1s per click)."""
-    meta, df_moves = load_game_moves(selected_game_url, username)
+    meta, df_moves = load_game_moves(selected_game_url, username, db_version())
 
     if df_moves is not None and not df_moves.empty:
         user_moves = df_moves[df_moves["is_user"]]
@@ -561,8 +571,7 @@ def render_refresh_controls() -> None:
     col_run, col_reload = st.sidebar.columns(2)
     if col_run.button("🔄 Refresh", help="Download new games, analyse them and sync the database"):
         if run_pipeline(skip_download):
-            st.cache_data.clear()
-            st.rerun()
+            st.rerun()  # the DB's new mtime invalidates the cached loaders
     if col_reload.button("Reload", help="Re-read the database without running the pipeline"):
         st.cache_data.clear()
         st.rerun()
@@ -577,7 +586,7 @@ username = st.sidebar.text_input("User", value=CHESS_COM_USERNAME)
 render_refresh_controls()
 
 try:
-    df = load_data(username)
+    df = load_data(username, db_version())
 except Exception as e:
     st.error(f"Could not read database. Make sure the pipeline has run. Error: {e}")
     st.stop()
@@ -712,184 +721,198 @@ tab_review, tab_puzzles, tab_patterns, tab_openings, tab_time, tab_endings, tab_
         "⏱️ Time Management",
         "🏁 Game Endings",
         "📈 Rating & Opponents",
-    ]
+    ],
+    # Lazy tabs: switching tabs reruns the script and only the open tab's content is
+    # built (each hidden tab cost ~0.1–0.7s on every interaction).
+    key="main_tabs",
+    on_change="rerun",
 )
 
 if has_meta:
-    user_moves_all = load_user_moves(username)
-    filtered_moves = user_moves_all[user_moves_all["game_url"].isin(filtered_df["game_url"])]
-    with tab_puzzles:
-        puzzles.render_puzzles(filtered_df, filtered_moves, DB_FILE)
-    with tab_patterns:
-        trends.render_trends(filtered_df, filtered_moves)
-    with tab_openings:
-        insights.render_openings(filtered_df)
-    with tab_time:
-        insights.render_time(filtered_df, filtered_moves)
-    with tab_endings:
-        insights.render_endings(filtered_df)
-    with tab_rating:
-        insights.render_rating(filtered_df)
+    def filtered_user_moves() -> pd.DataFrame:
+        user_moves_all = load_user_moves(username, db_version())
+        return user_moves_all[user_moves_all["game_url"].isin(filtered_df["game_url"])]
+
+    if tab_puzzles.open:
+        with tab_puzzles:
+            puzzles.render_puzzles(filtered_df, filtered_user_moves(), DB_FILE)
+    if tab_patterns.open:
+        with tab_patterns:
+            trends.render_trends(filtered_df, filtered_user_moves())
+    if tab_openings.open:
+        with tab_openings:
+            insights.render_openings(filtered_df)
+    if tab_time.open:
+        with tab_time:
+            insights.render_time(filtered_df, filtered_user_moves())
+    if tab_endings.open:
+        with tab_endings:
+            insights.render_endings(filtered_df)
+    if tab_rating.open:
+        with tab_rating:
+            insights.render_rating(filtered_df)
 else:
     for tab in (tab_puzzles, tab_patterns, tab_openings, tab_time, tab_endings, tab_rating):
-        with tab:
-            st.info("Game metadata not found. Run `python db.py` (or the pipeline) to build it.")
+        if tab.open:
+            with tab:
+                st.info("Game metadata not found. Run `python db.py` (or the pipeline) to build it.")
 
-with tab_review:
-    # 3. Turnaround Drill-Down Tables (mutually exclusive row selection)
-    st.markdown("---")
-    st.subheader("🔍 Turnaround Games Overview")
-    st.caption("Click any row in either table below to load that game directly into the Move-by-Move Inspector.")
+if tab_review.open:
+    with tab_review:
+        # 3. Turnaround Drill-Down Tables (mutually exclusive row selection)
+        st.markdown("---")
+        st.subheader("🔍 Turnaround Games Overview")
+        st.caption("Click any row in either table below to load that game directly into the Move-by-Move Inspector.")
 
-    if "inspected_game_url" not in st.session_state:
-        st.session_state.inspected_game_url = None
-    if "thrown_key_ver" not in st.session_state:
-        st.session_state.thrown_key_ver = 0
-    if "comeback_key_ver" not in st.session_state:
-        st.session_state.comeback_key_ver = 0
-
-
-    def on_select_thrown():
-        key = f"thrown_table_{st.session_state.thrown_key_ver}"
-        rows = st.session_state.get(key, {}).get("selection", {}).get("rows", [])
-        if rows:
-            row_idx = rows[0]
-            if row_idx < len(thrown_games):
-                st.session_state.inspected_game_url = thrown_games.iloc[row_idx]["game_url"]
-                st.session_state.game_category = "Thrown Games Only"
-                st.session_state.jump_to_turning_point = True
-                # Deselect any active row in Comeback Wins
-                st.session_state.comeback_key_ver += 1
+        if "inspected_game_url" not in st.session_state:
+            st.session_state.inspected_game_url = None
+        if "thrown_key_ver" not in st.session_state:
+            st.session_state.thrown_key_ver = 0
+        if "comeback_key_ver" not in st.session_state:
+            st.session_state.comeback_key_ver = 0
 
 
-    def on_select_comeback():
-        key = f"comeback_table_{st.session_state.comeback_key_ver}"
-        rows = st.session_state.get(key, {}).get("selection", {}).get("rows", [])
-        if rows:
-            row_idx = rows[0]
-            if row_idx < len(comeback_games):
-                st.session_state.inspected_game_url = comeback_games.iloc[row_idx]["game_url"]
-                st.session_state.game_category = "Comeback Games Only"
-                st.session_state.jump_to_turning_point = True
-                # Deselect any active row in Thrown Games
-                st.session_state.thrown_key_ver += 1
+        def on_select_thrown():
+            key = f"thrown_table_{st.session_state.thrown_key_ver}"
+            rows = st.session_state.get(key, {}).get("selection", {}).get("rows", [])
+            if rows:
+                row_idx = rows[0]
+                if row_idx < len(thrown_games):
+                    st.session_state.inspected_game_url = thrown_games.iloc[row_idx]["game_url"]
+                    st.session_state.game_category = "Thrown Games Only"
+                    st.session_state.jump_to_turning_point = True
+                    # Deselect any active row in Comeback Wins
+                    st.session_state.comeback_key_ver += 1
 
 
-    col_left, col_right = st.columns(2)
+        def on_select_comeback():
+            key = f"comeback_table_{st.session_state.comeback_key_ver}"
+            rows = st.session_state.get(key, {}).get("selection", {}).get("rows", [])
+            if rows:
+                row_idx = rows[0]
+                if row_idx < len(comeback_games):
+                    st.session_state.inspected_game_url = comeback_games.iloc[row_idx]["game_url"]
+                    st.session_state.game_category = "Comeback Games Only"
+                    st.session_state.jump_to_turning_point = True
+                    # Deselect any active row in Thrown Games
+                    st.session_state.thrown_key_ver += 1
 
-    with col_left:
-        st.error(f"🚨 Thrown Games ({len(thrown_games)})")
-        if not thrown_games.empty:
-            st.dataframe(
-                thrown_games[
-                    [
-                        "date_played",
-                        "opponent",
-                        "user_color",
-                        "user_result",
-                        "user_max_eval",
-                        "user_accuracy",
-                        "game_url",
-                    ]
-                ],
-                column_config={
-                    "date_played": st.column_config.DateColumn("Date"),
-                    "opponent": st.column_config.TextColumn("Opponent"),
-                    "user_color": st.column_config.TextColumn("Side"),
-                    "user_result": st.column_config.TextColumn("Result"),
-                    "user_max_eval": st.column_config.NumberColumn("Peak Eval", format="+%.2f"),
-                    "user_accuracy": st.column_config.NumberColumn("Accuracy", format="%.1f%%"),
-                    "game_url": st.column_config.LinkColumn("Game Link", display_text="Chess.com"),
-                },
-                hide_index=True,
-                width="stretch",
-                key=f"thrown_table_{st.session_state.thrown_key_ver}",
-                on_select=on_select_thrown,
-                selection_mode="single-row",
-            )
-        else:
-            st.caption("No thrown games in the current filter.")
 
-    with col_right:
-        st.success(f"💪 Comeback Wins ({len(comeback_games)})")
-        if not comeback_games.empty:
-            st.dataframe(
-                comeback_games[
-                    [
-                        "date_played",
-                        "opponent",
-                        "user_color",
-                        "user_min_eval",
-                        "user_accuracy",
-                        "game_url",
-                    ]
-                ],
-                column_config={
-                    "date_played": st.column_config.DateColumn("Date"),
-                    "opponent": st.column_config.TextColumn("Opponent"),
-                    "user_color": st.column_config.TextColumn("Side"),
-                    "user_min_eval": st.column_config.NumberColumn("Deepest Deficit", format="%.2f"),
-                    "user_accuracy": st.column_config.NumberColumn("Accuracy", format="%.1f%%"),
-                    "game_url": st.column_config.LinkColumn("Game Link", display_text="Chess.com"),
-                },
-                hide_index=True,
-                width="stretch",
-                key=f"comeback_table_{st.session_state.comeback_key_ver}",
-                on_select=on_select_comeback,
-                selection_mode="single-row",
-            )
-        else:
-            st.caption("No comeback wins in the current filter.")
+        col_left, col_right = st.columns(2)
 
-    # 4. DEEP-DIVE MOVE INSPECTOR WITH CHESSBOARD
-    st.markdown("---")
-    st.subheader("📊 Interactive Move-by-Move Inspector")
+        with col_left:
+            st.error(f"🚨 Thrown Games ({len(thrown_games)})")
+            if not thrown_games.empty:
+                st.dataframe(
+                    thrown_games[
+                        [
+                            "date_played",
+                            "opponent",
+                            "user_color",
+                            "user_result",
+                            "user_max_eval",
+                            "user_accuracy",
+                            "game_url",
+                        ]
+                    ],
+                    column_config={
+                        "date_played": st.column_config.DateColumn("Date"),
+                        "opponent": st.column_config.TextColumn("Opponent"),
+                        "user_color": st.column_config.TextColumn("Side"),
+                        "user_result": st.column_config.TextColumn("Result"),
+                        "user_max_eval": st.column_config.NumberColumn("Peak Eval", format="+%.2f"),
+                        "user_accuracy": st.column_config.NumberColumn("Accuracy", format="%.1f%%"),
+                        "game_url": st.column_config.LinkColumn("Game Link", display_text="Chess.com"),
+                    },
+                    hide_index=True,
+                    width="stretch",
+                    key=f"thrown_table_{st.session_state.thrown_key_ver}",
+                    on_select=on_select_thrown,
+                    selection_mode="single-row",
+                )
+            else:
+                st.caption("No thrown games in the current filter.")
 
-    if "game_category" not in st.session_state:
-        st.session_state.game_category = "All Games"
+        with col_right:
+            st.success(f"💪 Comeback Wins ({len(comeback_games)})")
+            if not comeback_games.empty:
+                st.dataframe(
+                    comeback_games[
+                        [
+                            "date_played",
+                            "opponent",
+                            "user_color",
+                            "user_min_eval",
+                            "user_accuracy",
+                            "game_url",
+                        ]
+                    ],
+                    column_config={
+                        "date_played": st.column_config.DateColumn("Date"),
+                        "opponent": st.column_config.TextColumn("Opponent"),
+                        "user_color": st.column_config.TextColumn("Side"),
+                        "user_min_eval": st.column_config.NumberColumn("Deepest Deficit", format="%.2f"),
+                        "user_accuracy": st.column_config.NumberColumn("Accuracy", format="%.1f%%"),
+                        "game_url": st.column_config.LinkColumn("Game Link", display_text="Chess.com"),
+                    },
+                    hide_index=True,
+                    width="stretch",
+                    key=f"comeback_table_{st.session_state.comeback_key_ver}",
+                    on_select=on_select_comeback,
+                    selection_mode="single-row",
+                )
+            else:
+                st.caption("No comeback wins in the current filter.")
 
-    game_category = st.radio(
-        "Filter games list:",
-        ["All Games", "Thrown Games Only", "Comeback Games Only"],
-        horizontal=True,
-        key="game_category",
-    )
+        # 4. DEEP-DIVE MOVE INSPECTOR WITH CHESSBOARD
+        st.markdown("---")
+        st.subheader("📊 Interactive Move-by-Move Inspector")
 
-    if game_category == "Thrown Games Only":
-        selectable_df = thrown_games.copy()
-    elif game_category == "Comeback Games Only":
-        selectable_df = comeback_games.copy()
-    else:
-        selectable_df = filtered_df.copy()
+        if "game_category" not in st.session_state:
+            st.session_state.game_category = "All Games"
 
-    if selectable_df.empty:
-        st.warning("No games match the selected filter category.")
-    else:
-        selectable_df = selectable_df.reset_index(drop=True)
-        selectable_df["label"] = (
-            selectable_df["date_played"].astype(str)
-            + " | vs "
-            + selectable_df["opponent"]
-            + " ("
-            + selectable_df["user_result"].str.upper()
-            + ", Min Deficit: "
-            + selectable_df["user_min_eval"].map("{:+.2f}".format)
-            + ")"
+        game_category = st.radio(
+            "Filter games list:",
+            ["All Games", "Thrown Games Only", "Comeback Games Only"],
+            horizontal=True,
+            key="game_category",
         )
 
-        default_idx = 0
-        if st.session_state.inspected_game_url in selectable_df["game_url"].values:
-            default_idx = int(
-                selectable_df.index[selectable_df["game_url"] == st.session_state.inspected_game_url][0]
+        if game_category == "Thrown Games Only":
+            selectable_df = thrown_games.copy()
+        elif game_category == "Comeback Games Only":
+            selectable_df = comeback_games.copy()
+        else:
+            selectable_df = filtered_df.copy()
+
+        if selectable_df.empty:
+            st.warning("No games match the selected filter category.")
+        else:
+            selectable_df = selectable_df.reset_index(drop=True)
+            selectable_df["label"] = (
+                selectable_df["date_played"].astype(str)
+                + " | vs "
+                + selectable_df["opponent"]
+                + " ("
+                + selectable_df["user_result"].str.upper()
+                + ", Min Deficit: "
+                + selectable_df["user_min_eval"].map("{:+.2f}".format)
+                + ")"
             )
 
-        selected_label = st.selectbox(
-            "Choose a game to inspect:",
-            options=selectable_df["label"].tolist(),
-            index=default_idx,
-        )
-        selected_row = selectable_df[selectable_df["label"] == selected_label].iloc[0]
-        selected_game_url = selected_row["game_url"]
-        st.session_state.inspected_game_url = selected_game_url
+            default_idx = 0
+            if st.session_state.inspected_game_url in selectable_df["game_url"].values:
+                default_idx = int(
+                    selectable_df.index[selectable_df["game_url"] == st.session_state.inspected_game_url][0]
+                )
 
-        render_move_inspector(selected_game_url, selected_row, username)
+            selected_label = st.selectbox(
+                "Choose a game to inspect:",
+                options=selectable_df["label"].tolist(),
+                index=default_idx,
+            )
+            selected_row = selectable_df[selectable_df["label"] == selected_label].iloc[0]
+            selected_game_url = selected_row["game_url"]
+            st.session_state.inspected_game_url = selected_game_url
+
+            render_move_inspector(selected_game_url, selected_row, username)
