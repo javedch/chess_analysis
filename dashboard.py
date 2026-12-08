@@ -589,15 +589,59 @@ if df.empty:
 df["date_played"] = pd.to_datetime(df["date_played"]).dt.date
 min_date, max_date = df["date_played"].min(), df["date_played"].max()
 
+# Don't cap at the newest game: the picker rejects anything past max_value, so choosing
+# today (or any day after the last sync) failed. Allow up to a week past today; filtering
+# to dates with no games is harmless.
+date_max_value = max(max_date, date.today()) + timedelta(days=7)
+
+# The picker's value lives in session state so the quick-range buttons can set it.
+# Clamp any stored range into the current bounds (they change when the user changes).
+_stored = st.session_state.get("date_range")
+if not (isinstance(_stored, tuple) and len(_stored) == 2):
+    st.session_state["date_range"] = (min_date, max_date)
+else:
+    _start, _end = _stored
+    st.session_state["date_range"] = (
+        min(max(_start, min_date), date_max_value),
+        min(max(_end, min_date), date_max_value),
+    )
+
+
+def _set_quick_range(start: date) -> None:
+    st.session_state["date_range"] = (max(start, min_date), date.today())
+
+
 st.sidebar.subheader("Filters")
 date_range = st.sidebar.date_input(
     "Select Date Interval",
-    value=(min_date, max_date),
+    key="date_range",
     min_value=min_date,
-    # Don't cap at the newest game: the picker rejects anything past max_value, so choosing
-    # today (or any day after the last sync) failed. Allow up to a week past today; filtering
-    # to dates with no games is harmless.
-    max_value=max(max_date, date.today()) + timedelta(days=7),
+    max_value=date_max_value,
+)
+
+_today = date.today()
+QUICK_RANGES = [
+    ("7 days", _today - timedelta(days=7)),
+    ("30 days", _today - timedelta(days=30)),
+    ("3 months", (pd.Timestamp(_today) - pd.DateOffset(months=3)).date()),
+    ("1 year", (pd.Timestamp(_today) - pd.DateOffset(years=1)).date()),
+]
+st.sidebar.caption("Last …")
+_quick_cols = st.sidebar.columns(2)
+for i, (label, start) in enumerate(QUICK_RANGES):
+    _quick_cols[i % 2].button(
+        label,
+        key=f"quick_range_{i}",
+        on_click=_set_quick_range,
+        args=(start,),
+        width="stretch",
+    )
+st.sidebar.button(
+    "All time",
+    key="quick_range_all",
+    on_click=_set_quick_range,
+    args=(min_date,),
+    width="stretch",
 )
 
 filtered_df = df.copy()
